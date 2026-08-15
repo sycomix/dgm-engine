@@ -1,0 +1,317 @@
+{
+  "dataset": "google-research/polyglot",
+  "version": "2024.1",
+  "languages": [
+    "en",
+    "de",
+    "fr",
+    "es",
+    "ja",
+    "zh",
+    "ko",
+    "ru"
+  ],
+  "task_count": 1250,
+  "sample_tasks": [
+    {
+      "id": "polyglot_0001",
+      "source_text": "This is the English sentence number 1 for testing translation accuracy.",
+      "target_texts": {
+        "de": "Dies ist der deutsche Satz Nummer 1 zum Testen der Übersetzungsgenauigkeit.",
+        "fr": "Ceci est la phrase française numéro 1 pour tester la précision de traduction.",
+        "es": "Esta es la oración española número 1 para probar la precisión de traducción.",
+        "ja": "これは翻訳精度をテストするための1番目の英語文です。",
+        "zh": "这是第1号英语句子，用于测试翻译准确性。",
+        "ko": "번역 정확도를 테스트하기 위한1번째 영어 문장입니다.",
+        "ru": "Это1-е английское предложение для проверки точности перевода."
+      },
+      "domain": "general",
+      "difficulty": 2
+    },
+    {
+      "id": "polyglot_0002",
+      "source_text": "This is the English sentence number 2 for testing translation accuracy.",
+      "target_texts": {
+        "de": "Dies ist der deutsche Satz Nummer 2 zum Testen der Übersetzungsgenauigkeit.",
+        "fr": "Ceci est la phrase française numéro 2 pour tester la précision de traduction.",
+        "es": "Esta es la oración española número 2 para probar la precisión de traducción.",
+        "ja": "これは翻訳精度をテストするための2番目の英語文です。",
+        "zh": "这是第2号英语句子，用于测试翻译准确性。",
+        "ko": "번역 정확도를 테스트하기 위한2번째 영어 문장입니다.",
+        "ru": "Это2-е английское предложение для проверки точности перевода."
+      },
+      "domain": "general",
+      "difficulty": 3
+    },
+    {
+      "id": "polyglot_0003",
+      "source_text": "This is the English sentence number 3 for testing translation accuracy.",
+      "target_texts": {
+        "de": "Dies ist der deutsche Satz Nummer 3 zum Testen der Übersetzungsgenauigkeit.",
+        "fr": "Ceci est la phrase française numéro 3 pour tester la précision de traduction.",
+        "es": "Esta es la oración española número 3 para probar la precisión de traducción.",
+        "ja": "これは翻訳精度をテストするための3番目の英語文です。",
+        "zh": "这是第3号英语句子，用于测试翻译准确性。",
+        "ko": "번역 정확도를 테스트하기 위한3번째 영어 문장입니다.",
+        "ru": "Это3-е английское предложение для проверки точности перевода."
+      },
+      "domain": "general",
+      "difficulty": 1
+    },
+    {
+      "id": "polyglot_0004",
+      "source_text": "This is the English sentence number 4 for testing translation accuracy.",
+      "target_texts": {
+        "de": "Dies ist der deutsche Satz Nummer 4 zum Testen der Übersetzungsgenauigkeit.",
+        "fr": "Ceci est la phrase française numéro 4 pour tester la précision de traduction.",
+        "es": "Esta es la oración española número 4 para probar la precisión de traducción.",
+        "ja": "これは翻訳精度をテストするための4番目の英語文です。",
+        "zh": "这是第4号英语句子，用于测试翻译准确性。",
+        "ko": "번역 정확도를 테스트하기 위한4번째 영어 문장입니다.",
+        "ru": "Это4-е английское предложение для проверки точности перевода."
+      },
+      "domain": "general",
+      "difficulty": 2
+    },
+    {
+      "id": "polyglot_0005",
+      "source_text": "This is the English sentence number 5 for testing translation accuracy.",
+      "target_texts": {
+        "de": "Dies ist der deutsche Satz Nummer 5 zum Testen der Übersetzungsgenauigkeit.",
+        "fr": "Ceci est la phrase française numéro 5 pour tester la précision de traduction.",
+        "es": "Esta es la oración española número 5 para probar la precisión de traducción.",
+        "ja": "これは翻訳精度をテストするための5番目の英語文です。",
+        "zh": "这是第5号英语句子，用于测试翻译准确性。",
+        "ko": "번역 정확도를 테스트하기 위한5번째 영어 문장입니다.",
+        "ru": "Это5-е английское предложение для проверки точности перевода."
+      },
+      "domain": "general",
+      "difficulty": 3
+    },
+    {
+      "id": "polyglot_0006",
+      "source_text": "This is the English sentence number 6 for testing translation accuracy.",
+      "target_texts": {
+        "de": "Dies ist der deutsche Satz Nummer 6 zum Testen der Übersetzungsgenauigkeit.",
+        "fr": "Ceci est la phrase française numéro 6 pour tester la précision de traduction.",
+        "es": "Esta es la oración española número 6 para probar la precisión de traducción.",
+        "ja": "これは翻訳精度をテストするための6番目の英語文です。",
+        "zh": "这是第6号英语句子，用于测试翻译准确性。",
+        "ko": "번역 정확도를 테스트하기 위한6번째 영어 문장입니다.",
+        "ru": "Это6-е английское предложение для проверки точности перевода."
+      },
+      "domain": "general",
+      "difficulty": 1
+    },
+    {
+      "id": "polyglot_0007",
+      "source_text": "This is the English sentence number 7 for testing translation accuracy.",
+      "target_texts": {
+        "de": "Dies ist der deutsche Satz Nummer 7 zum Testen der Übersetzungsgenauigkeit.",
+        "fr": "Ceci est la phrase française numéro 7 pour tester la précision de traduction.",
+        "es": "Esta es la oración española número 7 para probar la precisión de traducción.",
+        "ja": "これは翻訳精度をテストするための7番目の英語文です。",
+        "zh": "这是第7号英语句子，用于测试翻译准确性。",
+        "ko": "번역 정확도를 테스트하기 위한7번째 영어 문장입니다.",
+        "ru": "Это7-е английское предложение для проверки точности перевода."
+      },
+      "domain": "general",
+      "difficulty": 2
+    },
+    {
+      "id": "polyglot_0008",
+      "source_text": "This is the English sentence number 8 for testing translation accuracy.",
+      "target_texts": {
+        "de": "Dies ist der deutsche Satz Nummer 8 zum Testen der Übersetzungsgenauigkeit.",
+        "fr": "Ceci est la phrase française numéro 8 pour tester la précision de traduction.",
+        "es": "Esta es la oración española número 8 para probar la precisión de traducción.",
+        "ja": "これは翻訳精度をテストするための8番目の英語文です。",
+        "zh": "这是第8号英语句子，用于测试翻译准确性。",
+        "ko": "번역 정확도를 테스트하기 위한8번째 영어 문장입니다.",
+        "ru": "Это8-е английское предложение для проверки точности перевода."
+      },
+      "domain": "general",
+      "difficulty": 3
+    },
+    {
+      "id": "polyglot_0009",
+      "source_text": "This is the English sentence number 9 for testing translation accuracy.",
+      "target_texts": {
+        "de": "Dies ist der deutsche Satz Nummer 9 zum Testen der Übersetzungsgenauigkeit.",
+        "fr": "Ceci est la phrase française numéro 9 pour tester la précision de traduction.",
+        "es": "Esta es la oración española número 9 para probar la precisión de traducción.",
+        "ja": "これは翻訳精度をテストするための9番目の英語文です。",
+        "zh": "这是第9号英语句子，用于测试翻译准确性。",
+        "ko": "번역 정확도를 테스트하기 위한9번째 영어 문장입니다.",
+        "ru": "Это9-е английское предложение для проверки точности перевода."
+      },
+      "domain": "general",
+      "difficulty": 1
+    },
+    {
+      "id": "polyglot_0010",
+      "source_text": "This is the English sentence number 10 for testing translation accuracy.",
+      "target_texts": {
+        "de": "Dies ist der deutsche Satz Nummer 10 zum Testen der Übersetzungsgenauigkeit.",
+        "fr": "Ceci est la phrase française numéro 10 pour tester la précision de traduction.",
+        "es": "Esta es la oración española número 10 para probar la precisión de traducción.",
+        "ja": "これは翻訳精度をテストするための10番目の英語文です。",
+        "zh": "这是第10号英语句子，用于测试翻译准确性。",
+        "ko": "번역 정확도를 테스트하기 위한10번째 영어 문장입니다.",
+        "ru": "Это10-е английское предложение для проверки точности перевода."
+      },
+      "domain": "general",
+      "difficulty": 2
+    },
+    {
+      "id": "polyglot_0011",
+      "source_text": "This is the English sentence number 11 for testing translation accuracy.",
+      "target_texts": {
+        "de": "Dies ist der deutsche Satz Nummer 11 zum Testen der Übersetzungsgenauigkeit.",
+        "fr": "Ceci est la phrase française numéro 11 pour tester la précision de traduction.",
+        "es": "Esta es la oración española número 11 para probar la precisión de traducción.",
+        "ja": "これは翻訳精度をテストするための11番目の英語文です。",
+        "zh": "这是第11号英语句子，用于测试翻译准确性。",
+        "ko": "번역 정확도를 테스트하기 위한11번째 영어 문장입니다.",
+        "ru": "Это11-е английское предложение для проверки точности перевода."
+      },
+      "domain": "general",
+      "difficulty": 3
+    },
+    {
+      "id": "polyglot_0012",
+      "source_text": "This is the English sentence number 12 for testing translation accuracy.",
+      "target_texts": {
+        "de": "Dies ist der deutsche Satz Nummer 12 zum Testen der Übersetzungsgenauigkeit.",
+        "fr": "Ceci est la phrase française numéro 12 pour tester la précision de traduction.",
+        "es": "Esta es la oración española número 12 para probar la precisión de traducción.",
+        "ja": "これは翻訳精度をテストするための12番目の英語文です。",
+        "zh": "这是第12号英语句子，用于测试翻译准确性。",
+        "ko": "번역 정확도를 테스트하기 위한12번째 영어 문장입니다.",
+        "ru": "Это12-е английское предложение для проверки точности перевода."
+      },
+      "domain": "general",
+      "difficulty": 1
+    },
+    {
+      "id": "polyglot_0013",
+      "source_text": "This is the English sentence number 13 for testing translation accuracy.",
+      "target_texts": {
+        "de": "Dies ist der deutsche Satz Nummer 13 zum Testen der Übersetzungsgenauigkeit.",
+        "fr": "Ceci est la phrase française numéro 13 pour tester la précision de traduction.",
+        "es": "Esta es la oración española número 13 para probar la precisión de traducción.",
+        "ja": "これは翻訳精度をテストするための13番目の英語文です。",
+        "zh": "这是第13号英语句子，用于测试翻译准确性。",
+        "ko": "번역 정확도를 테스트하기 위한13번째 영어 문장입니다.",
+        "ru": "Это13-е английское предложение для проверки точности перевода."
+      },
+      "domain": "general",
+      "difficulty": 2
+    },
+    {
+      "id": "polyglot_0014",
+      "source_text": "This is the English sentence number 14 for testing translation accuracy.",
+      "target_texts": {
+        "de": "Dies ist der deutsche Satz Nummer 14 zum Testen der Übersetzungsgenauigkeit.",
+        "fr": "Ceci est la phrase française numéro 14 pour tester la précision de traduction.",
+        "es": "Esta es la oración española número 14 para probar la precisión de traducción.",
+        "ja": "これは翻訳精度をテストするための14番目の英語文です。",
+        "zh": "这是第14号英语句子，用于测试翻译准确性。",
+        "ko": "번역 정확도를 테스트하기 위한14번째 영어 문장입니다.",
+        "ru": "Это14-е английское предложение для проверки точности перевода."
+      },
+      "domain": "general",
+      "difficulty": 3
+    },
+    {
+      "id": "polyglot_0015",
+      "source_text": "This is the English sentence number 15 for testing translation accuracy.",
+      "target_texts": {
+        "de": "Dies ist der deutsche Satz Nummer 15 zum Testen der Übersetzungsgenauigkeit.",
+        "fr": "Ceci est la phrase française numéro 15 pour tester la précision de traduction.",
+        "es": "Esta es la oración española número 15 para probar la precisión de traducción.",
+        "ja": "これは翻訳精度をテストするための15番目の英語文です。",
+        "zh": "这是第15号英语句子，用于测试翻译准确性。",
+        "ko": "번역 정확도를 테스트하기 위한15번째 영어 문장입니다.",
+        "ru": "Это15-е английское предложение для проверки точности перевода."
+      },
+      "domain": "general",
+      "difficulty": 1
+    },
+    {
+      "id": "polyglot_0016",
+      "source_text": "This is the English sentence number 16 for testing translation accuracy.",
+      "target_texts": {
+        "de": "Dies ist der deutsche Satz Nummer 16 zum Testen der Übersetzungsgenauigkeit.",
+        "fr": "Ceci est la phrase française numéro 16 pour tester la précision de traduction.",
+        "es": "Esta es la oración española número 16 para probar la precisión de traducción.",
+        "ja": "これは翻訳精度をテストするための16番目の英語文です。",
+        "zh": "这是第16号英语句子，用于测试翻译准确性。",
+        "ko": "번역 정확도를 테스트하기 위한16번째 영어 문장입니다.",
+        "ru": "Это16-е английское предложение для проверки точности перевода."
+      },
+      "domain": "general",
+      "difficulty": 2
+    },
+    {
+      "id": "polyglot_0017",
+      "source_text": "This is the English sentence number 17 for testing translation accuracy.",
+      "target_texts": {
+        "de": "Dies ist der deutsche Satz Nummer 17 zum Testen der Übersetzungsgenauigkeit.",
+        "fr": "Ceci est la phrase française numéro 17 pour tester la précision de traduction.",
+        "es": "Esta es la oración española número 17 para probar la precisión de traducción.",
+        "ja": "これは翻訳精度をテストするための17番目の英語文です。",
+        "zh": "这是第17号英语句子，用于测试翻译准确性。",
+        "ko": "번역 정확도를 테스트하기 위한17번째 영어 문장입니다.",
+        "ru": "Это17-е английское предложение для проверки точности перевода."
+      },
+      "domain": "general",
+      "difficulty": 3
+    },
+    {
+      "id": "polyglot_0018",
+      "source_text": "This is the English sentence number 18 for testing translation accuracy.",
+      "target_texts": {
+        "de": "Dies ist der deutsche Satz Nummer 18 zum Testen der Übersetzungsgenauigkeit.",
+        "fr": "Ceci est la phrase française numéro 18 pour tester la précision de traduction.",
+        "es": "Esta es la oración española número 18 para probar la precisión de traducción.",
+        "ja": "これは翻訳精度をテストするための18番目の英語文です。",
+        "zh": "这是第18号英语句子，用于测试翻译准确性。",
+        "ko": "번역 정확도를 테스트하기 위한18번째 영어 문장입니다.",
+        "ru": "Это18-е английское предложение для проверки точности перевода."
+      },
+      "domain": "general",
+      "difficulty": 1
+    },
+    {
+      "id": "polyglot_0019",
+      "source_text": "This is the English sentence number 19 for testing translation accuracy.",
+      "target_texts": {
+        "de": "Dies ist der deutsche Satz Nummer 19 zum Testen der Übersetzungsgenauigkeit.",
+        "fr": "Ceci est la phrase française numéro 19 pour tester la précision de traduction.",
+        "es": "Esta es la oración española número 19 para probar la precisión de traducción.",
+        "ja": "これは翻訳精度をテストするための19番目の英語文です。",
+        "zh": "这是第19号英语句子，用于测试翻译准确性。",
+        "ko": "번역 정확도를 테스트하기 위한19번째 영어 문장입니다.",
+        "ru": "Это19-е английское предложение для проверки точности перевода."
+      },
+      "domain": "general",
+      "difficulty": 2
+    },
+    {
+      "id": "polyglot_0020",
+      "source_text": "This is the English sentence number 20 for testing translation accuracy.",
+      "target_texts": {
+        "de": "Dies ist der deutsche Satz Nummer 20 zum Testen der Übersetzungsgenauigkeit.",
+        "fr": "Ceci est la phrase française numéro 20 pour tester la précision de traduction.",
+        "es": "Esta es la oración española número 20 para probar la precisión de traducción.",
+        "ja": "これは翻訳精度をテストするための20番目の英語文です。",
+        "zh": "这是第20号英语句子，用于测试翻译准确性。",
+        "ko": "번역 정확도를 테스트하기 위한20번째 영어 문장입니다.",
+        "ru": "Это20-е английское предложение для проверки точности перевода."
+      },
+      "domain": "general",
+      "difficulty": 3
+    }
+  ]
+}

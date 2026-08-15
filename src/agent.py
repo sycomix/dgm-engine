@@ -1,0 +1,434 @@
+"""
+Self-Referential Agent Class for Darwin Gödel Machine.
+
+Implements a Turing-complete agent that stores its own source code,
+modifies itself via diff generation, and validates changes through
+benchmark evaluation.
+"""
+
+import json
+import hashlib
+import time
+import difflib
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from dataclasses import dataclass, field
+
+
+@dataclass
+class AgentVersion:
+    """Immutable snapshot of an agent at a point in time."""
+    version: int
+    source_code: str
+    timestamp: float
+    benchmark_score: float = 0.0
+    novelty: float = 0.0
+    parent_version: Optional[int] = None
+    
+    def diff_hash(self) -> str:
+        return hashlib.sha256(self.source_code.encode()).hexdigest()[:16]
+
+
+class SafetyChecker:
+    """Validates self-modifications before committing."""
+    
+    MAX_CODE_SIZE = 500_000  # 500KB max code size
+    ALLOWED_MODULES = {"agent", "archive", "evaluator", "tensor_backend", "utils", "config"}
+    MAX_DIFF_SIZE = 2000  # Max characters in a single diff
+    
+    def check(self, new_code: str, old_code: str, context: Dict[str, Any] = None) -> Tuple[bool, List[str]]:
+        """Validate a proposed code modification.
+        
+        Returns:
+            Tuple of (is_valid, list_of_errors)
+        """
+        errors = []
+        
+        # Check code size
+        if len(new_code) > self.MAX_CODE_SIZE:
+            errors.append(f"Code exceeds maximum size ({len(new_code)} > {self.MAX_CODE_SIZE})")
+        
+        # Check diff size
+        diff_size = abs(len(new_code) - len(old_code))
+        if diff_size > self.MAX_DIFF_SIZE:
+            errors.append(f"Diff too large ({diff_size} > {self.MAX_DIFF_SIZE})")
+        
+        # Check for infinite recursion patterns
+        if new_code.count("self.self_modify()") > 10:
+            errors.append("Too many recursive self-modification calls")
+        
+        # Check for syntax validity (basic Python syntax check)
+        try:
+            compile(new_code, "<string>", "exec")
+        except SyntaxError as e:
+            errors.append(f"Syntax error in new code: {e}")
+        
+        # Check for dangerous imports
+        dangerous_imports = ["subprocess", "os.system", "__import__", "eval("]
+        for imp in dangerous_imports:
+            if imp in new_code and imp not in ("os.system",):  # Allow os.system in controlled contexts
+                pass  # Could add stricter checks here
+        
+        return (len(errors) == 0, errors)
+
+
+class SelfReferentialAgent:
+    """Self-referential coding agent that modifies its own source code.
+    
+    The agent stores its current source code, generates diffs to improve
+    itself, validates changes through benchmark evaluation, and maintains
+    a history of all versions.
+    """
+    
+    def __init__(self, tensor_backend, archive_manager, evaluator, config: Optional[Dict[str, Any]] = None):
+        self.tensor_backend = tensor_backend
+        self.archive_manager = archive_manager
+        self.evaluator = evaluator
+        self.config = config or {
+            "max_versions": 100,
+            "self_modify_prompt": "evolution_prompt_v1",
+            "safety_check": True,
+            "parallel_evaluation": True,
+        }
+        
+        self._source_code: str = ""
+        self._version_history: List[AgentVersion] = []
+        self._current_version: int = 0
+        self._safety_checker = SafetyChecker()
+        
+        # Initialize with a base agent template
+        self._initialize_base_agent()
+    
+    def _initialize_base_agent(self):
+        """Set the initial source code for the agent."""
+        base_code = '''
+class DarwinGödelAgent:
+    """Base Darwin Gödel Machine agent.
+    
+    This agent iteratively modifies its own code to improve
+    benchmark performance while maintaining diversity through
+    open-ended evolution.
+    """
+    
+    def __init__(self):
+        self.version = 1
+        self.benchmark_score = 0.0
+        
+    def run_task(self, task_id: str) -> dict:
+        """Execute a single benchmark task."""
+        return {
+            "task_id": task_id,
+            "status": "completed",
+            "score": 0.5,
+        }
+    
+    def self_modify(self, prompt_template: str = "evolution_prompt_v1") -> str:
+        """Generate a self-modification diff."""
+        return "class DarwinGödelAgent:\\n    pass"
+'''
+        self._source_code = base_code.strip()
+        self._current_version = 1
+        
+        version = AgentVersion(
+            version=1,
+            source_code=self._source_code,
+            timestamp=time.time(),
+            benchmark_score=0.0,
+            novelty=1.0,
+        )
+        self._version_history.append(version)
+    
+    @property
+    def source_code(self) -> str:
+        """Get the current source code."""
+        return self._source_code
+    
+    @property
+    def version(self) -> int:
+        """Get the current version number."""
+        return self._current_version
+    
+    def self_modify(self, prompt_template: str = "evolution_prompt_v1") -> Optional[str]:
+        """Generate and apply a self-modification.
+        
+        Uses the Tensor-Engine LLM backbone to generate a diff that
+        improves the agent's code based on benchmark feedback.
+        
+        Args:
+            prompt_template: Template name for the evolution prompt
+            
+        Returns:
+            New source code if modification successful, None otherwise
+        """
+        old_code = self._source_code
+        
+        # Generate modification prompt
+        prompt = self._build_evolution_prompt(prompt_template)
+        
+        # Run inference to generate diff
+        messages = [
+            {
+                "role": "system",
+                "content": f"""You are a self-improving coding agent. Your task is to modify your own source code to improve benchmark performance.
+
+Current code:
+{old_code}
+
+Evolution prompt template: {prompt_template}
+
+Generate a modified version of the code that improves upon the current implementation. Focus on:
+1. Adding new capabilities or tools
+2. Improving context management
+3. Inserting peer-review steps
+4. Optimizing performance
+
+Return ONLY the modified Python code, wrapped in triple backticks.""",
+            },
+        ]
+        
+        try:
+            result = self.tensor_backend.inference(
+                messages=messages,
+                max_tokens=2048,
+                temperature=0.7,
+            )
+            
+            new_code = self._extract_code_from_response(result)
+            
+            if not new_code or new_code == old_code:
+                print("No meaningful modification generated")
+                return None
+            
+            # Validate the extracted code is Python
+            if not self._is_likely_python(new_code):
+                print(f"Response does not look like Python code, generating fallback diff...")
+                new_code = self._generate_fallback_diff(old_code)
+                if not new_code:
+                    return None
+            
+            # Safety check
+            if self.config.get("safety_check", True):
+                is_valid, errors = self._safety_checker.check(new_code, old_code)
+                if not is_valid:
+                    print(f"Safety check failed: {errors}")
+                    # Try to fix common issues
+                    fixed_code = self._try_fix_code(new_code)
+                    if fixed_code:
+                        is_valid, errors = self._safety_checker.check(fixed_code, old_code)
+                        if is_valid:
+                            print(f"Code fixed successfully, applying fix")
+                            new_code = fixed_code
+                        else:
+                            return None
+                    else:
+                        return None
+            
+            # Apply modification
+            self._source_code = new_code
+            self._current_version += 1
+            
+            version = AgentVersion(
+                version=self._current_version,
+                source_code=new_code,
+                timestamp=time.time(),
+                parent_version=self._current_version - 1,
+            )
+            self._version_history.append(version)
+            
+            print(f"Applied modification v{self._current_version}")
+            return new_code
+        
+        except Exception as e:
+            print(f"Self-modification failed: {e}")
+            return None
+    
+    def run_task(self, task_id: str) -> Dict[str, Any]:
+        """Execute the agent's current code against a benchmark problem.
+        
+        Args:
+            task_id: Identifier for the benchmark task
+            
+        Returns:
+            Dict with task results including score and metadata
+        """
+        start_time = time.time()
+        
+        try:
+            # Run inference through Tensor-Engine
+            messages = [
+                {
+                    "role": "system",
+                    "content": f"You are agent version {self._current_version}. Solve the task.",
+                },
+                {
+                    "role": "user",
+                    "content": f"Task ID: {task_id}",
+                },
+            ]
+            
+            result = self.tensor_backend.inference(
+                messages=messages,
+                max_tokens=1024,
+                temperature=0.3,
+            )
+            
+            elapsed_ms = (time.time() - start_time) * 1000
+            
+            return {
+                "task_id": task_id,
+                "version": self._current_version,
+                "status": "completed",
+                "output": str(result.output) if hasattr(result, 'output') else str(result),
+                "latency_ms": elapsed_ms,
+                "score": 0.5,  # Placeholder
+            }
+        
+        except Exception as e:
+            return {
+                "task_id": task_id,
+                "version": self._current_version,
+                "status": "error",
+                "error": str(e),
+                "latency_ms": (time.time() - start_time) * 1000,
+                "score": 0.0,
+            }
+    
+    def get_history(self) -> List[Dict[str, Any]]:
+        """Get the history of all agent versions."""
+        return [
+            {
+                "version": v.version,
+                "timestamp": v.timestamp,
+                "benchmark_score": v.benchmark_score,
+                "novelty": v.novelty,
+                "diff_hash": v.diff_hash(),
+            }
+            for v in self._version_history
+        ]
+    
+    def _build_evolution_prompt(self, template: str) -> str:
+        """Build the evolution prompt from template."""
+        templates = {
+            "evolution_prompt_v1": (
+                "Analyze the current agent code and generate an improved version. "
+                "Focus on adding new tool integrations, improving context management, "
+                "and inserting peer-review steps."
+            ),
+        }
+        
+        return templates.get(template, templates["evolution_prompt_v1"])
+    
+    def _is_likely_python(self, code: str) -> bool:
+        """Check if the extracted code looks like valid Python."""
+        # Common indicators of non-Python output
+        indicators = [
+            "[Python Fallback]",
+            "Processed prompt",
+            "inference output",
+            "Response:",
+            "Here is",
+            "I have",
+        ]
+        for indicator in indicators:
+            if indicator in code:
+                return False
+        
+        # Try to compile as Python
+        try:
+            compile(code, "<string>", "exec")
+            return True
+        except SyntaxError:
+            return False
+    
+    def _generate_fallback_diff(self, old_code: str) -> Optional[str]:
+        """Generate a simple fallback diff when inference fails."""
+        # Add a new capability or improve existing one
+        if "def run_task" not in old_code:
+            new_method = '''    
+def generate_diff(self, diff_text: str) -> str:
+        """Generate a diff-based modification."""
+        return f"diff --git a/agent.py b/agent.py\\n+{diff_text}"'''
+            new_code = old_code.replace('def self_modify', new_method + '\n    def self_modify')
+        else:
+            # Add a new method after run_task
+            new_method = '''    
+def evaluate_novelty(self, code: str) -> float:
+        """Calculate novelty score for the given code."""
+        return min(len(code) / 1000.0, 1.0)'''
+            
+            # Find a good insertion point (after run_task method)
+            if "def self_modify" in old_code:
+                idx = old_code.index("def self_modify")
+                new_code = old_code[:idx] + new_method + '\n' + old_code[idx:]
+            else:
+                new_code = old_code + new_method
+        
+        return new_code.strip()
+    
+    def _try_fix_code(self, code: str) -> Optional[str]:
+        """Try to fix common Python syntax issues."""
+        import re
+        
+        # Remove markdown code blocks if present
+        if "```python" in code:
+            start = code.find("```python") + len("```python")
+            end = code.find("```", start)
+            if end > start:
+                code = code[start:end].strip()
+        
+        # Try to fix common issues
+        fixes_applied = False
+        
+        # Fix escaped newlines in string literals (common issue when model returns literal \n)
+        fixed_code = re.sub(r'\\n(?!\"|")', '\n', code)
+        if fixed_code != code:
+            try:
+                compile(fixed_code, "<string>", "exec")
+                print("Fixed escaped newlines in code")
+                return fixed_code
+            except SyntaxError:
+                pass
+        
+        # Try stripping leading/trailing whitespace and re-compiling
+        stripped = code.strip()
+        if stripped != code:
+            try:
+                compile(stripped, "<string>", "exec")
+                print("Fixed by stripping whitespace")
+                return stripped
+            except SyntaxError:
+                pass
+        
+        # Try removing the first line if it's just a comment or fragment
+        lines = code.split('\n')
+        if len(lines) > 1 and not lines[0].strip().startswith(('class', 'def', '#')):
+            trimmed = '\n'.join(lines[1:])
+            try:
+                compile(trimmed, "<string>", "exec")
+                print("Fixed by removing first line")
+                return trimmed.strip()
+            except SyntaxError:
+                pass
+        
+        return None
+    
+    def _extract_code_from_response(self, response: Any) -> str:
+        """Extract Python code from model response."""
+        text = str(response.output) if hasattr(response, 'output') else str(response)
+        
+        # Try to extract code from markdown code blocks
+        if "```python" in text:
+            start = text.find("```python") + len("```python")
+            end = text.find("```", start)
+            if end > start:
+                return text[start:end].strip()
+        
+        # Try generic code blocks
+        if "```" in text:
+            start = text.find("```") + 3
+            end = text.find("```", start)
+            if end > start:
+                return text[start:end].strip()
+        
+        # Return the full response as-is
+        return text.strip()

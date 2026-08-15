@@ -1,0 +1,47 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Rust
+target/
+**/*.rs.bak
+**/*.rs.swp
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Project data
+data/archive/
+data/swe_bench/tasks.json
+data/polyglot/tasks.json
+models/*.safetensors
+*.tmp
+
+# Tensor-Engine submodule
+Tensor-Engine/target/
+Tensor-Engine/target-wheels/
+
+# OS
+.DS_Store
+Thumbs.db

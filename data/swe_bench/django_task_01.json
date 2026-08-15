@@ -1,0 +1,11 @@
+{
+  "task_id": "django__django-11725",
+  "repo": "https://github.com/django/django.git",
+  "version": "4.2.7",
+  "issue_type": "bug",
+  "difficulty": "medium",
+  "problem_statement": "When using QuerySet.values_list() with flat=True on an empty queryset, a TypeError is raised because NoneType does not have __iter__",
+  "test_code": "\nimport django\nfrom django.conf import settings\n\nsettings.configure(\n    DEBUG=True,\n    DATABASES={{\"default\": {{\"ENGINE\": \"django.db.backends.sqlite3\", \"NAME\": \":memory:\"}}}},\n)\ndjango.setup()\n\ndef test_empty_queryset_flat():\n    from django.contrib.auth.models import User\n    qs = User.objects.filter(username=\"nonexistent\").values_list(\"username\", flat=True)\n    result = list(qs)  # Should be empty list, not TypeError\n    assert result == [], f\"Expected empty list, got {{result}}\"\n    print(\"PASS: Empty queryset with flat=True works correctly\")\n\ntest_empty_queryset_flat()\n",
+  "expected_pass": true,
+  "failing_before_fix": true
+}

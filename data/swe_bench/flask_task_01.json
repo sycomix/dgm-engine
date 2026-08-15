@@ -1,0 +1,11 @@
+{
+  "task_id": "flask-flask-2468",
+  "repo": "https://github.com/pallets/flask.git",
+  "version": "3.0.0",
+  "issue_type": "bug",
+  "difficulty": "easy",
+  "problem_statement": "Blueprint.register_blueprint() does not properly handle URL prefix concatenation with trailing slashes",
+  "test_code": "\nfrom flask import Flask, Blueprint\n\ndef test_blueprint_prefix_slash():\n    app = Flask(__name__)\n    \n    bp = Blueprint(\"test_bp\", __name__, url_prefix=\"/api/\")\n    \n    @bp.route(\"/data\")\n    def get_data():\n        return \"OK\"\n    \n    # Check that the route is registered correctly\n    app.register_blueprint(bp)\n    \n    with app.test_client() as client:\n        response = client.get(\"/api/data\")\n        assert response.status_code == 200, f\"Expected 200, got {{response.status_code}}\"\n        assert response.data == b\"OK\"\n        print(\"PASS: Blueprint URL prefix with trailing slash works correctly\")\n\ntest_blueprint_prefix_slash()\n",
+  "expected_pass": true,
+  "failing_before_fix": true
+}

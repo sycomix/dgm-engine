@@ -1,0 +1,274 @@
+{
+  "config": {
+    "max_generations": 10,
+    "parents_per_generation": 2,
+    "benchmark_tasks": 5,
+    "selection_method": "open-ended",
+    "backend": {
+      "backend": "python",
+      "num_layers": 12,
+      "num_heads": 12,
+      "hidden_size": 768,
+      "max_tokens": 2048,
+      "temperature": 0.7
+    },
+    "evaluator": {
+      "max_workers": 4,
+      "timeout_seconds": 30,
+      "parallel": true
+    },
+    "agent": {
+      "max_versions": 100,
+      "safety_check": true
+    }
+  },
+  "results": [
+    {
+      "generation": 1,
+      "parent_ids": [
+        "2e412505",
+        "9ff41ac7"
+      ],
+      "agent_id": "3f4c4e78",
+      "fitness": 1.0,
+      "novelty": 0.0,
+      "pass_rate": 1.0,
+      "avg_latency_ms": 0.6303787231445312
+    },
+    {
+      "generation": 1,
+      "parent_ids": [
+        "2e412505",
+        "9ff41ac7"
+      ],
+      "agent_id": "e8eea045",
+      "fitness": 1.0,
+      "novelty": 0.0,
+      "pass_rate": 1.0,
+      "avg_latency_ms": 0.24890899658203125
+    },
+    {
+      "generation": 2,
+      "parent_ids": [
+        "2e412505",
+        "e0b5ec81"
+      ],
+      "agent_id": "0bb0d089",
+      "fitness": 1.0,
+      "novelty": 0.0,
+      "pass_rate": 1.0,
+      "avg_latency_ms": 0.25027990341186523
+    },
+    {
+      "generation": 2,
+      "parent_ids": [
+        "2e412505",
+        "e0b5ec81"
+      ],
+      "agent_id": "101ef4d6",
+      "fitness": 1.0,
+      "novelty": 0.0,
+      "pass_rate": 1.0,
+      "avg_latency_ms": 0.0
+    },
+    {
+      "generation": 3,
+      "parent_ids": [
+        "2e412505",
+        "6f54e3bb"
+      ],
+      "agent_id": "83e5c621",
+      "fitness": 1.0,
+      "novelty": 0.0,
+      "pass_rate": 1.0,
+      "avg_latency_ms": 0.25027990341186523
+    },
+    {
+      "generation": 3,
+      "parent_ids": [
+        "2e412505",
+        "6f54e3bb"
+      ],
+      "agent_id": "73705f03",
+      "fitness": 1.0,
+      "novelty": 0.0,
+      "pass_rate": 1.0,
+      "avg_latency_ms": 0.2498030662536621
+    },
+    {
+      "generation": 4,
+      "parent_ids": [
+        "2e412505",
+        "6f54e3bb"
+      ],
+      "agent_id": "5d9f25cc",
+      "fitness": 1.0,
+      "novelty": 0.0,
+      "pass_rate": 1.0,
+      "avg_latency_ms": 0.2504587173461914
+    },
+    {
+      "generation": 4,
+      "parent_ids": [
+        "2e412505",
+        "6f54e3bb"
+      ],
+      "agent_id": "3d3d7c0b",
+      "fitness": 1.0,
+      "novelty": 0.0,
+      "pass_rate": 1.0,
+      "avg_latency_ms": 0.24944543838500977
+    },
+    {
+      "generation": 5,
+      "parent_ids": [
+        "2e412505",
+        "c5de0e02"
+      ],
+      "agent_id": "471f1021",
+      "fitness": 1.0,
+      "novelty": 0.0,
+      "pass_rate": 1.0,
+      "avg_latency_ms": 0.2505183219909668
+    },
+    {
+      "generation": 5,
+      "parent_ids": [
+        "2e412505",
+        "c5de0e02"
+      ],
+      "agent_id": "b50619c9",
+      "fitness": 1.0,
+      "novelty": 0.0,
+      "pass_rate": 1.0,
+      "avg_latency_ms": 0.0
+    },
+    {
+      "generation": 6,
+      "parent_ids": [
+        "2e412505",
+        "c5de0e02"
+      ],
+      "agent_id": "32f007dc",
+      "fitness": 1.0,
+      "novelty": 0.0,
+      "pass_rate": 1.0,
+      "avg_latency_ms": 0.0
+    },
+    {
+      "generation": 6,
+      "parent_ids": [
+        "2e412505",
+        "c5de0e02"
+      ],
+      "agent_id": "75f5a012",
+      "fitness": 1.0,
+      "novelty": 0.0,
+      "pass_rate": 1.0,
+      "avg_latency_ms": 0.25016069412231445
+    },
+    {
+      "generation": 7,
+      "parent_ids": [
+        "2e412505",
+        "e0b5ec81"
+      ],
+      "agent_id": "d1db94ba",
+      "fitness": 1.0,
+      "novelty": 0.0,
+      "pass_rate": 1.0,
+      "avg_latency_ms": 0.25153160095214844
+    },
+    {
+      "generation": 7,
+      "parent_ids": [
+        "2e412505",
+        "e0b5ec81"
+      ],
+      "agent_id": "0a0224e6",
+      "fitness": 1.0,
+      "novelty": 0.0,
+      "pass_rate": 1.0,
+      "avg_latency_ms": 0.25010108947753906
+    },
+    {
+      "generation": 8,
+      "parent_ids": [
+        "2e412505",
+        "6e171f15"
+      ],
+      "agent_id": "98a24d88",
+      "fitness": 1.0,
+      "novelty": 0.0,
+      "pass_rate": 1.0,
+      "avg_latency_ms": 0.2504587173461914
+    },
+    {
+      "generation": 8,
+      "parent_ids": [
+        "2e412505",
+        "6e171f15"
+      ],
+      "agent_id": "6ae7311f",
+      "fitness": 1.0,
+      "novelty": 0.0,
+      "pass_rate": 1.0,
+      "avg_latency_ms": 0.24968385696411133
+    },
+    {
+      "generation": 9,
+      "parent_ids": [
+        "2e412505",
+        "c5de0e02"
+      ],
+      "agent_id": "daa24456",
+      "fitness": 1.0,
+      "novelty": 0.0,
+      "pass_rate": 1.0,
+      "avg_latency_ms": 0.25010108947753906
+    },
+    {
+      "generation": 9,
+      "parent_ids": [
+        "2e412505",
+        "c5de0e02"
+      ],
+      "agent_id": "f12f249a",
+      "fitness": 1.0,
+      "novelty": 0.0,
+      "pass_rate": 1.0,
+      "avg_latency_ms": 0.24962425231933594
+    },
+    {
+      "generation": 10,
+      "parent_ids": [
+        "2e412505",
+        "e0b5ec81"
+      ],
+      "agent_id": "88f925d8",
+      "fitness": 1.0,
+      "novelty": 0.0,
+      "pass_rate": 1.0,
+      "avg_latency_ms": 0.0
+    },
+    {
+      "generation": 10,
+      "parent_ids": [
+        "2e412505",
+        "e0b5ec81"
+      ],
+      "agent_id": "9a53887c",
+      "fitness": 1.0,
+      "novelty": 0.0,
+      "pass_rate": 1.0,
+      "avg_latency_ms": 0.25016069412231445
+    }
+  ],
+  "archive_stats": {
+    "total_agents": 40,
+    "avg_fitness": 1.0,
+    "avg_novelty": 0.025,
+    "max_fitness": 1.0,
+    "archive_size": 40
+  }
+}

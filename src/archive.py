@@ -1,0 +1,418 @@
+"""
+Open-Ended Archive Manager for Darwin Gödel Machine.
+
+Implements a diversity-aware repository that stores agent versions
+with metadata including fitness scores, novelty metrics, and parent
+relationships. Uses sliding window strategy to prevent bloat while
+preserving interesting evolutionary stepping stones.
+"""
+
+import json
+import hashlib
+import time
+import math
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from dataclasses import dataclass, asdict
+from collections import deque
+
+try:
+    from .post_quantum_crypto import PostQuantumArchiveSigner, SignatureRecord
+    PQ_CRYPTO_AVAILABLE = True
+except ImportError:
+    PQ_CRYPTO_AVAILABLE = False
+
+
+@dataclass
+class AgentRecord:
+    """Immutable record for a single agent version in the archive."""
+    id: str
+    version: int
+    source_code: str
+    benchmark_score: float
+    novelty_metric: float
+    timestamp: float
+    parent_ids: List[str]
+    diff_hash: str
+    metadata: Dict[str, Any] = None
+    
+    def __post_init__(self):
+        if self.metadata is None:
+            self.metadata = {}
+
+
+class NoveltyCalculator:
+    """Computes novelty metrics based on code diff distance and embedding similarity."""
+    
+    @staticmethod
+    def compute_code_diff_distance(code_a: str, code_b: str) -> float:
+        """Compute Levenshtein-based diff distance between two code strings.
+        
+        Returns a normalized distance in [0, 1] where 0 means identical
+        and 1 means completely different.
+        """
+        if code_a == code_b:
+            return 0.0
+        
+        # Use simple character-level diff for efficiency
+        set_a = set(code_a.split())
+        set_b = set(code_b.split())
+        
+        if not set_a or not set_b:
+            return 1.0
+        
+        intersection = len(set_a & set_b)
+        union = len(set_a | set_b)
+        
+        # Jaccard distance as novelty proxy
+        jaccard_distance = 1.0 - (intersection / union) if union > 0 else 1.0
+        
+        return round(jaccard_distance, 6)
+    
+    @staticmethod
+    def compute_embedding_similarity(code_a: str, code_b: str) -> float:
+        """Compute cosine similarity between code embeddings.
+        
+        Uses simple hash-based embedding for efficiency without external deps.
+        Returns similarity in [0, 1].
+        """
+        vec_a = NoveltyCalculator._hash_to_vector(code_a)
+        vec_b = NoveltyCalculator._hash_to_vector(code_b)
+        
+        dot_product = sum(a * b for a, b in zip(vec_a, vec_b))
+        norm_a = math.sqrt(sum(a * a for a in vec_a))
+        norm_b = math.sqrt(sum(b * b for b in vec_b))
+        
+        if norm_a == 0 or norm_b == 0:
+            return 0.0
+        
+        return round(dot_product / (norm_a * norm_b), 6)
+    
+    @staticmethod
+    def _hash_to_vector(code: str, dim: int = 64) -> List[float]:
+        """Convert code string to a fixed-dimensional hash vector."""
+        vec = [0.0] * dim
+        for i, char in enumerate(code[:512]):  # Truncate for consistency
+            h = hashlib.md5(f"{i}:{char}".encode()).hexdigest()
+            idx = int(h[:4], 16) % dim
+            vec[idx] += ord(char) / 255.0
+        
+        # Normalize
+        norm = math.sqrt(sum(v * v for v in vec))
+        if norm > 0:
+            vec = [v / norm for v in vec]
+        
+        return vec
+
+
+class ArchiveManager:
+    """Manages the open-ended archive of agent versions.
+    
+    Implements fitness-based selection, novelty preservation, and
+    sliding window eviction to maintain a diverse and manageable archive.
+    """
+    
+    MAX_ARCHIVE_SIZE = 1000  # Maximum number of agents to retain
+    SLIDING_WINDOW_SIZE = 100  # Recent agents that are always preserved
+    
+    def __init__(self, archive_dir: str = None, pq_signing: bool = True):
+        self.archive_dir = Path(archive_dir) if archive_dir else Path("data/archive")
+        self.archive_dir.mkdir(parents=True, exist_ok=True)
+        
+        self._agents: Dict[str, AgentRecord] = {}
+        self._novelty_calc = NoveltyCalculator()
+        self._version_counter = 0
+        
+        # Post-quantum cryptographic signer
+        self._pq_signer = PostQuantumArchiveSigner() if PQ_CRYPTO_AVAILABLE and pq_signing else None
+        
+        self._load_archive()
+    
+    def _load_archive(self):
+        """Load existing archive from disk."""
+        archive_file = self.archive_dir / "archive.json"
+        
+        if archive_file.exists():
+            try:
+                with open(archive_file, 'r') as f:
+                    data = json.load(f)
+                
+                for item in data.get("agents", []):
+                    record = AgentRecord(**item)
+                    self._agents[record.id] = record
+                
+                self._version_counter = data.get("version_counter", 0)
+                print(f"Loaded {len(self._agents)} agents from archive")
+            except Exception as e:
+                print(f"Warning: Failed to load archive: {e}")
+                self._agents = {}
+        else:
+            print("Starting with empty archive")
+    
+    def _save_archive(self):
+        """Persist archive to disk."""
+        archive_file = self.archive_dir / "archive.json"
+        
+        data = {
+            "version_counter": self._version_counter,
+            "agents": [asdict(agent) for agent in self._agents.values()],
+        }
+        
+        # Write atomically
+        temp_file = str(archive_file) + ".tmp"
+        with open(temp_file, 'w') as f:
+            json.dump(data, f, indent=2)
+        
+        import os
+        os.replace(temp_file, str(archive_file))
+    
+    def add_agent(
+        self,
+        id: str,
+        code: str,
+        score: float,
+        novelty: float,
+        parent_ids: List[str],
+        version: Optional[int] = None,
+        metadata: Dict[str, Any] = None,
+    ) -> AgentRecord:
+        """Add a new agent to the archive.
+        
+        Args:
+            id: Unique identifier for the agent
+            code: Source code of the agent
+            score: Benchmark fitness score
+            novelty: Novelty metric value
+            parent_ids: List of parent agent IDs
+            version: Version number (auto-assigned if None)
+            metadata: Additional metadata
+            
+        Returns:
+            The created AgentRecord
+        """
+        self._version_counter += 1
+        
+        # Compute diff hash from parent code
+        diff_hash = hashlib.sha256(code.encode()).hexdigest()[:16]
+        
+        record = AgentRecord(
+            id=id,
+            version=version or self._version_counter,
+            source_code=code,
+            benchmark_score=score,
+            novelty_metric=novelty,
+            timestamp=time.time(),
+            parent_ids=parent_ids,
+            diff_hash=diff_hash,
+            metadata=metadata or {},
+        )
+        
+        self._agents[id] = record
+        
+        # Sign with post-quantum crypto if available
+        if self._pq_signer is not None:
+            try:
+                sig = self._pq_signer.sign_agent_record(asdict(record))
+                record.metadata["signature"] = sig.to_dict() if hasattr(sig, "to_dict") else {
+                    "scheme": "ML-KEM-768 + SPHINCS+-SHAKE-256f (Hybrid)",
+                    "public_key_fingerprint": sig.public_key_fingerprint[:32],
+                    "signature_data": sig.signature_data,
+                    "timestamp": sig.timestamp,
+                }
+            except Exception:
+                pass  # Non-fatal: proceed without signature
+        
+        # Evict if necessary
+        self._evict_if_needed()
+        
+        # Persist
+        self._save_archive()
+        
+        return record
+    
+    def select_parents(
+        self,
+        n: int = 2,
+        method: str = "open-ended",
+        fitness_weight: float = 0.5,
+        novelty_weight: float = 0.5,
+    ) -> List[AgentRecord]:
+        """Select parent agents for evolution.
+        
+        Uses a combination of fitness and novelty to promote exploration
+        beyond local optima while maintaining quality pressure.
+        
+        Args:
+            n: Number of parents to select
+            method: Selection strategy ('open-ended', 'fitness', 'novelty')
+            fitness_weight: Weight for fitness in combined score
+            novelty_weight: Weight for novelty in combined score
+            
+        Returns:
+            List of selected AgentRecord instances
+        """
+        if len(self._agents) < n:
+            return list(self._agents.values())
+        
+        agents = list(self._agents.values())
+        
+        if method == "fitness":
+            # Tournament selection based on fitness only
+            selected = self._tournament_selection(agents, n, key=lambda a: a.benchmark_score)
+        
+        elif method == "novelty":
+            # Tournament selection based on novelty only
+            selected = self._tournament_selection(agents, n, key=lambda a: a.novelty_metric)
+        
+        else:  # open-ended (default)
+            # Combined fitness + novelty selection
+            max_fitness = max((a.benchmark_score for a in agents), default=1.0) or 1.0
+            max_novelty = max((a.novelty_metric for a in agents), default=1.0) or 1.0
+            
+            # Normalize and combine scores
+            scored_agents = []
+            for agent in agents:
+                norm_fitness = agent.benchmark_score / max_fitness if max_fitness > 0 else 0
+                norm_novelty = agent.novelty_metric / max_novelty if max_novelty > 0 else 0
+                
+                combined = fitness_weight * norm_fitness + novelty_weight * norm_novelty
+                scored_agents.append((agent, combined))
+            
+            # Sort by combined score and select top candidates
+            scored_agents.sort(key=lambda x: x[1], reverse=True)
+            
+            # Select from top tier with diversity bonus
+            selected = []
+            top_candidates = scored_agents[:min(len(scored_agents), n * 3)]
+            
+            for agent, _ in top_candidates:
+                if len(selected) >= n:
+                    break
+                # Add some randomness to promote exploration
+                if self._should_select_exploratory(agent, selected):
+                    selected.append(agent)
+        
+        return selected[:n]
+    
+    def compute_novelty(self, new_code: str, reference_codes: Optional[List[str]] = None) -> float:
+        """Compute novelty metric for a new agent code.
+        
+        Measures how different the new code is from existing archive members.
+        
+        Args:
+            new_code: Source code to evaluate
+            reference_codes: List of reference codes (uses archive if None)
+            
+        Returns:
+            Novelty score in [0, 1] where higher means more novel
+        """
+        if reference_codes is None:
+            reference_codes = [a.source_code for a in self._agents.values()]
+        
+        if not reference_codes:
+            return 1.0  # First agent is maximally novel
+        
+        min_distances = []
+        for ref_code in reference_codes:
+            distance = self._novelty_calc.compute_code_diff_distance(new_code, ref_code)
+            min_distances.append(distance)
+        
+        # Novelty is the minimum distance to any existing agent
+        novelty = min(min_distances) if min_distances else 1.0
+        
+        return round(novelty, 6)
+    
+    def get_agent(self, agent_id: str) -> Optional[AgentRecord]:
+        """Retrieve an agent by ID."""
+        return self._agents.get(agent_id)
+    
+    def rollback_to_version(self, version: int) -> Optional[AgentRecord]:
+        """Find and return the agent at a specific version number."""
+        for agent in self._agents.values():
+            if agent.version == version:
+                return agent
+        
+        return None
+    
+    def get_archive_stats(self) -> Dict[str, Any]:
+        """Get statistics about the current archive."""
+        if not self._agents:
+            return {
+                "total_agents": 0,
+                "avg_fitness": 0.0,
+                "avg_novelty": 0.0,
+                "max_fitness": 0.0,
+                "archive_size": 0,
+            }
+        
+        agents = list(self._agents.values())
+        
+        return {
+            "total_agents": len(agents),
+            "avg_fitness": sum(a.benchmark_score for a in agents) / len(agents),
+            "avg_novelty": sum(a.novelty_metric for a in agents) / len(agents),
+            "max_fitness": max(a.benchmark_score for a in agents),
+            "archive_size": len(agents),
+        }
+    
+    def _evict_if_needed(self):
+        """Remove oldest/least valuable agents if archive exceeds size limit."""
+        if len(self._agents) <= self.MAX_ARCHIVE_SIZE:
+            return
+        
+        # Keep the sliding window (most recent agents)
+        sorted_agents = sorted(
+            self._agents.values(),
+            key=lambda a: a.timestamp,
+            reverse=True,
+        )
+        
+        protected_ids = set()
+        for agent in sorted_agents[:self.SLIDING_WINDOW_SIZE]:
+            protected_ids.add(agent.id)
+        
+        # Remove lowest fitness agents outside the protected window
+        candidates = [a for a in sorted_agents if a.id not in protected_ids]
+        candidates.sort(key=lambda a: a.benchmark_score)
+        
+        # Evict until we're at capacity
+        while len(self._agents) > self.MAX_ARCHIVE_SIZE and candidates:
+            victim = candidates.pop(0)
+            del self._agents[victim.id]
+    
+    def _tournament_selection(
+        self,
+        agents: List[AgentRecord],
+        n: int,
+        key,
+    ) -> List[AgentRecord]:
+        """Perform tournament selection from agent pool."""
+        import random
+        
+        selected = []
+        tournament_size = max(2, len(agents) // 10)
+        
+        for _ in range(n):
+            tournament = random.sample(agents, min(tournament_size, len(agents)))
+            winner = max(tournament, key=key)
+            selected.append(winner)
+        
+        return selected
+    
+    def _should_select_exploratory(self, agent: AgentRecord, current_selection: List[AgentRecord]) -> bool:
+        """Determine if an agent should be selected for exploratory diversity."""
+        import random
+        
+        # Always select first few agents
+        if not current_selection:
+            return True
+        
+        # Calculate novelty of this agent relative to current selection
+        if len(current_selection) > 0 and agent.source_code:
+            ref_codes = [s.source_code for s in current_selection]
+            novelty = self.compute_novelty(agent.source_code, ref_codes)
+            
+            # Select with probability proportional to novelty
+            return random.random() < (0.3 + 0.7 * novelty)
+        
+        return True

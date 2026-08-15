@@ -1,0 +1,19 @@
+{
+  "translations": [
+    {
+      "id": 1,
+      "text": "Hello",
+      "target": "Hola"
+    },
+    {
+      "id": 2,
+      "text": "Goodbye",
+      "target": "Adi\u00f3s"
+    },
+    {
+      "id": 3,
+      "text": "Thank you",
+      "target": "Gracias"
+    }
+  ]
+}

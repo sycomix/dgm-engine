@@ -1,0 +1,280 @@
+"""
+Darwin Gödel Machine - Main Entry Point
+
+Runs the full self-improvement evolution loop:
+1. Initialize Tensor-Engine backend
+2. Create agent with self-referential capabilities
+3. Run evolution loop for specified generations
+4. Log results and archive state
+"""
+
+import json
+import time
+import argparse
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+# Add src to path
+import sys
+sys.path.insert(0, str(Path(__file__).parent / "src"))
+
+from tensor_backend import TensorBackend
+from agent import SelfReferentialAgent
+from archive import ArchiveManager
+from evaluator import Evaluator
+
+
+def run_evolution_loop(
+    config: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Run the full Darwin Gödel Machine evolution loop.
+    
+    Implements the core self-improvement cycle:
+    1. Select parents from archive using open-ended selection
+    2. Generate self-modifications via Tensor-Engine LLM
+    3. Evaluate modifications on benchmark tasks
+    4. Add successful agents to archive with fitness + novelty scores
+    
+    Args:
+        config: Configuration dict with evolution parameters
+        
+    Returns:
+        Dict with evolution results and statistics
+    """
+    print("=" * 60)
+    print("DARWIN GÖDEL MACHINE - Self-Improving Agent Evolution")
+    print("=" * 60)
+    
+    # Initialize components
+    print("\n[1/5] Initializing Tensor-Engine backend...")
+    tensor_backend = TensorBackend(config.get("backend", {}))
+    
+    print("[2/5] Initializing archive manager...")
+    archive_dir = config.get("archive_dir", "data/archive")
+    archive_manager = ArchiveManager(archive_dir)
+    
+    print("[3/5] Initializing evaluator...")
+    evaluator = Evaluator(tensor_backend, config.get("evaluator", {}))
+    
+    print("[4/5] Initializing self-referential agent...")
+    agent = SelfReferentialAgent(
+        tensor_backend=tensor_backend,
+        archive_manager=archive_manager,
+        evaluator=evaluator,
+        config=config.get("agent", {}),
+    )
+    
+    print("[5/5] Setting up evolution parameters...")
+    max_generations = config.get("max_generations", 10)
+    parents_per_generation = config.get("parents_per_generation", 2)
+    benchmark_tasks_per_eval = config.get("benchmark_tasks", 5)
+    selection_method = config.get("selection_method", "open-ended")
+    
+    print(f"\nEvolution parameters:")
+    print(f"  Max generations: {max_generations}")
+    print(f"  Parents per generation: {parents_per_generation}")
+    print(f"  Benchmark tasks per eval: {benchmark_tasks_per_eval}")
+    print(f"  Selection method: {selection_method}")
+    
+    # Evolution loop
+    print("\n" + "=" * 60)
+    print("STARTING EVOLUTION LOOP")
+    print("=" * 60)
+    
+    evolution_log = []
+    
+    for generation in range(1, max_generations + 1):
+        print(f"\n{'='*20} GENERATION {generation}/{max_generations} {'='*20}")
+        
+        generation_start = time.time()
+        
+        # Select parents from archive
+        parents = archive_manager.select_parents(
+            n=parents_per_generation,
+            method=selection_method,
+        )
+        
+        if not parents and generation == 1:
+            print("Starting with initial agent (no parents in archive)")
+            parents = [None]
+        
+        # Generate self-modifications
+        for i, parent in enumerate(parents):
+            print(f"\n--- Parent {i+1}/{parents_per_generation} ---")
+            
+            if parent:
+                print(f"  ID: {parent.id}")
+                print(f"  Score: {parent.benchmark_score:.4f}")
+                print(f"  Novelty: {parent.novelty_metric:.4f}")
+                
+                # Use parent's code as starting point
+                agent._source_code = parent.source_code
+                agent._current_version = parent.version + 1
+            
+            # Self-modify
+            new_code = agent.self_modify(
+                prompt_template=config.get("prompt_template", "evolution_prompt_v1"),
+            )
+            
+            if not new_code:
+                print("  No modification generated, skipping evaluation")
+                continue
+            
+            # Evaluate on benchmark tasks
+            print("\n  Evaluating on benchmark...")
+            
+            # Get benchmark tasks
+            dataset = evaluator.get_dataset("swe_bench")
+            tasks = dataset.get_tasks(n=benchmark_tasks_per_eval)
+            
+            # Run evaluation
+            summary = evaluator.run_batch(
+                agent_code=agent.source_code,
+                tasks=tasks,
+                dataset_name="swe_bench",
+            )
+            
+            fitness = summary.pass_rate
+            novelty = archive_manager.compute_novelty(agent.source_code)
+            
+            print(f"  Pass rate: {summary.pass_rate:.4f}")
+            print(f"  Novelty: {novelty:.4f}")
+            print(f"  Avg latency: {summary.avg_latency_ms:.2f}ms")
+            
+            # Add to archive
+            import uuid
+            agent_id = str(uuid.uuid4())[:8]
+            
+            record = archive_manager.add_agent(
+                id=agent_id,
+                code=agent.source_code,
+                score=fitness,
+                novelty=novelty,
+                parent_ids=[p.id for p in parents if p],
+            )
+            
+            # Log generation results
+            gen_result = {
+                "generation": generation,
+                "parent_ids": [p.id for p in parents if p] if parents else ["initial"],
+                "agent_id": agent_id,
+                "fitness": fitness,
+                "novelty": novelty,
+                "pass_rate": summary.pass_rate,
+                "avg_latency_ms": summary.avg_latency_ms,
+            }
+            evolution_log.append(gen_result)
+        
+        generation_elapsed = time.time() - generation_start
+        print(f"\nGeneration {generation} completed in {generation_elapsed:.2f}s")
+    
+    # Print final archive stats
+    print("\n" + "=" * 60)
+    print("EVOLUTION COMPLETE")
+    print("=" * 60)
+    
+    stats = archive_manager.get_archive_stats()
+    print(f"\nArchive statistics:")
+    print(f"  Total agents: {stats['total_agents']}")
+    print(f"  Average fitness: {stats['avg_fitness']:.4f}")
+    print(f"  Maximum fitness: {stats['max_fitness']:.4f}")
+    print(f"  Average novelty: {stats['avg_novelty']:.4f}")
+    
+    # Save evolution log
+    log_path = Path("data/evolution_log.json")
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(log_path, 'w') as f:
+        json.dump({
+            "config": config,
+            "results": evolution_log,
+            "archive_stats": stats,
+        }, f, indent=2)
+    
+    print(f"\nEvolution log saved to {log_path}")
+    
+    return {
+        "evolution_log": evolution_log,
+        "archive_stats": stats,
+        "agent_history": agent.get_history(),
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Darwin Gödel Machine - Self-Improving Agent Evolution"
+    )
+    parser.add_argument(
+        "--generations",
+        type=int,
+        default=10,
+        help="Maximum number of evolution generations (default: 10)",
+    )
+    parser.add_argument(
+        "--parents",
+        type=int,
+        default=2,
+        help="Number of parents per generation (default: 2)",
+    )
+    parser.add_argument(
+        "--benchmark-tasks",
+        type=int,
+        default=5,
+        help="Number of benchmark tasks per evaluation (default: 5)",
+    )
+    parser.add_argument(
+        "--selection-method",
+        choices=["open-ended", "fitness", "novelty"],
+        default="open-ended",
+        help="Selection method for parents (default: open-ended)",
+    )
+    parser.add_argument(
+        "--backend",
+        choices=["rust", "python"],
+        default="python",
+        help="Backend to use (default: python)",
+    )
+    parser.add_argument(
+        "--server-url",
+        type=str,
+        default=None,
+        help="Tensor-Engine HTTP server URL for parallel inference",
+    )
+    
+    args = parser.parse_args()
+    
+    config = {
+        "max_generations": args.generations,
+        "parents_per_generation": args.parents,
+        "benchmark_tasks": args.benchmark_tasks,
+        "selection_method": args.selection_method,
+        "backend": {
+            "backend": args.backend,
+            "num_layers": 12,
+            "num_heads": 12,
+            "hidden_size": 768,
+            "max_tokens": 2048,
+            "temperature": 0.7,
+        },
+        "evaluator": {
+            "max_workers": 4,
+            "timeout_seconds": 30,
+            "parallel": True,
+        },
+        "agent": {
+            "max_versions": 100,
+            "safety_check": True,
+        },
+    }
+    
+    if args.server_url:
+        config["backend"]["server_url"] = args.server_url
+    
+    results = run_evolution_loop(config)
+    
+    print("\n" + "=" * 60)
+    print("DARWIN GÖDEL MACHINE evolution complete!")
+    print("=" * 60)
+
+
+if __name__ == "__main__":
+    main()

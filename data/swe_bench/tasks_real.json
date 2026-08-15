@@ -1,0 +1,24 @@
+[
+  {
+    "task_id": "django__django-11725",
+    "repo": "https://github.com/django/django.git",
+    "version": "4.2.7",
+    "issue_type": "bug",
+    "difficulty": "medium",
+    "problem_statement": "When using QuerySet.values_list() with flat=True on an empty queryset, a TypeError is raised because NoneType does not have __iter__",
+    "test_code": "import django\nfrom django.conf import settings\n\nsettings.configure(\n    DEBUG=True,\n    DATABASES={\"default\": {\"ENGINE\": \"django.db.backends.sqlite3\", \"NAME\": \":memory:\"}},\n)\ndjango.setup()\n\ndef test_empty_queryset_flat():\n    from django.contrib.auth.models import User\n    qs = User.objects.filter(username=\"nonexistent\").values_list(\"username\", flat=True)\n    result = list(qs)  # Should be empty list, not TypeError\n    assert result == [], f\"Expected empty list, got {result}\"\n    print(\"PASS: Empty queryset with flat=True works correctly\")\n\ntest_empty_queryset_flat()",
+    "expected_pass": true,
+    "failing_before_fix": true
+  },
+  {
+    "task_id": "flask-flask-2468",
+    "repo": "https://github.com/pallets/flask.git",
+    "version": "3.0.0",
+    "issue_type": "bug",
+    "difficulty": "easy",
+    "problem_statement": "Blueprint.register_blueprint() does not properly handle URL prefix concatenation with trailing slashes",
+    "test_code": "from flask import Flask, Blueprint\n\ndef test_blueprint_prefix_slash():\n    app = Flask(__name__)\n    \n    bp = Blueprint(\"test_bp\", __name__, url_prefix=\"/api/\")\n    \n    @bp.route(\"/data\")\n    def get_data():\n        return \"OK\"\n    \n    # Check that the route is registered correctly\n    app.register_blueprint(bp)\n    \n    with app.test_client() as client:\n        response = client.get(\"/api/data\")\n        assert response.status_code == 200, f\"Expected 200, got {response.status_code}\"\n        assert response.data == b\"OK\"\n        print(\"PASS: Blueprint URL prefix with trailing slash works correctly\")\n\ntest_blueprint_prefix_slash()",
+    "expected_pass": true,
+    "failing_before_fix": true
+  }
+]
