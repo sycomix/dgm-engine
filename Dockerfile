@@ -6,13 +6,15 @@
 
 # ------------------------------------------------------------------
 # Stage 1: Build Rust Tensor-Engine + DGM Engine PyO3 bindings
-FROM python:3.11-slim AS rust-builder
+FROM python:3.11 AS rust-builder
 
 # Install Rust toolchain and build dependencies
+# Note: Using python:3.11 (not slim) to ensure full C standard library is available
+# patchelf is required by maturin to fix RPATHs in the built .so (OpenBLAS/gfortran)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl gcc pkg-config libopenblas-dev libssl-dev \
+    curl gcc g++ pkg-config patchelf libopenblas-dev libopenblas0-pthread libgfortran5 libssl-dev libc6-dev \
     && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
-    && source $HOME/.cargo/env \
+    && . $HOME/.cargo/env \
     && rustup install stable \
     && pip install --no-cache-dir maturin
 
@@ -23,17 +25,19 @@ COPY rust/ ./rust/
 COPY tensor-engine/ ./tensor-engine/
 
 # Build the Rust libraries in release mode
-RUN source $HOME/.cargo/env && \
-    cd tensor-engine && cargo build --release && \
+RUN . $HOME/.cargo/env && \
+    cd tensor-engine && cargo build --all-features --release && \
     cd ../rust && cargo build --release --all-features
 
 # Copy Python project files and build maturin wheel
 COPY pyproject.toml ./pyproject.toml
+COPY main.py ./main.py
 COPY src/ ./src/
 COPY models/ ./models/
 
-RUN source $HOME/.cargo/env && \
-    maturin develop --release
+# Build the wheel (maturin develop requires a virtualenv, so we use build + pip install)
+RUN . $HOME/.cargo/env && \
+    maturin build --release -i python3.11
 
 # ------------------------------------------------------------------
 # Stage 2: Runtime image (minimal)
@@ -55,14 +59,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# Copy only the compiled wheels and runtime artifacts
+# Copy the built wheel and runtime artifacts
+# maturin places the wheel in <manifest-dir>/target/wheels/ (manifest is rust/Cargo.toml)
+COPY --from=rust-builder /build/dgm_engine/rust/target/wheels/ /tmp/wheels/
 COPY --from=rust-builder /build/dgm_engine/src/ ./src/
-COPY --from=rust-builder /build/dm_engine/models/ ./models/
-COPY --from=rust-builder /build/dmg_engine/data/ ./data/
+COPY --from=rust-builder /build/dgm_engine/models/ ./models/
+COPY --from=rust-builder /build/dgm_engine/main.py ./main.py
 
-# Copy maturin-built wheels into site-packages using RUN + cp (COPY doesn't support multi-line continuation)
-RUN mkdir -p /usr/local/lib/python3.11/site-packages/ && \
-    cp -r /root/.local/share/maturin/* /usr/local/lib/python3.11/site-packages/ 2>/dev/null || true
+# Install the wheel
+RUN pip install --no-cache-dir /tmp/wheels/*.whl && \
+    rm -rf /tmp/wheels
 
 ENV PYTHONUNBUFFERED=1 \
     RUST_LOG=info \
@@ -80,5 +86,5 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
     CMD curl -f http://localhost:8080/health || exit 1
 
 # Entrypoint
-ENTRYPOINT ["python", "-m", "dgm_engine.main"]
+ENTRYPOINT ["python", "main.py"]
 CMD ["--help"]

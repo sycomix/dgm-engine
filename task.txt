@@ -1,0 +1,141 @@
+Here is the modified `task.txt` with the contents of `tweaks.txt` integrated throughout the architecture and implementation instructions:
+
+```markdown
+LOCAL TENSOR ENGINE SOURCE: "I:\Tensor-Engine" COPY INTO PROJECT DO NOT MODIFY ORIGINAL
+
+# 🧠 LLM Instructional Prompt: Recreate Darwin Gödel Machine with Tensor-Engine (Wavefunction-Driven)
+
+## 🎯 ROLE & OBJECTIVE
+You are a senior AI systems engineer and Rust/Python developer. Your task is to implement the **Darwin Gödel Machine (DGM)** architecture described in `arXiv:2505.22954v2` using the `sycomix/Tensor-Engine` framework as the core ML runtime. The system must be a self-referential, self-improving coding agent that iteratively modifies its own Python codebase, evaluates itself on coding benchmarks, and maintains an open-ended archive of diverse agents for future evolution. 
+
+**Critical Update:** Replace discrete weight matrices with a continuous wavefunction $\Psi$ evolving on a 9-dimensional toroidal manifold ($T^9$) governed by the Unified Field Interference Equation (UFIE):
+$$\partial^2\Psi/\partial t^2 = c^2\nabla^2_g \Psi - \alpha(1-\hat{r})\partial\Psi/\partial t + \beta|\Psi|^2\Psi + \Sigma E_i(x,t)$$
+Memory, attention, and reasoning emerge from wave interference rather than static lookup tables.
+
+## 📖 CORE CONCEPTS (FROM PAPER & TWEAKS)
+1. **Self-Referential Loop**: The agent writes/edits its own source code to improve performance on downstream tasks.
+2. **Empirical Validation**: Self-modifications are validated by benchmark scores (SWE-bench, Polyglot) and Hamiltonian energy conservation metrics.
+3. **Open-Ended Archive**: Maintains a growing library of agents. Selection combines fitness and novelty to enable long-term exploration beyond local optima.
+4. **Wavefunction-Driven State**: Information is encoded as complex wavefunction amplitudes across a 9D toroidal topology. The 9D Hilbert space-filling curve (Skilling algorithm) ensures optimal memory locality.
+5. **Neuroplastic Transformer (NPT)**: Attention operates natively on the wavefunction $\Psi$, dynamically adjusting interference patterns based on context.
+6. **Autonomous Behavioral Loop**: Agents exhibit dopamine, serotonin, ATP metabolism, and boredom-driven exploration to modulate learning rates and exploration vs. exploitation.
+7. **Safety & Concurrency**: Sandbox execution, traceable diffs, parallel evaluation, and post-quantum cryptographic verification are mandatory.
+
+## 🏗️ FRAMEWORK INTEGRATION: `sycomix/Tensor-Engine`
+You must leverage the following capabilities from `https://github.com/sycomix/Tensor-Engine`:
+- **Core Runtime**: Use PyO3 bindings via `maturin develop --release`. All tensor ops use `te.Tensor`, which wraps `ndarray::ArrayD<f32>` (or `f64` for complex amplitudes) with thread-safe `Arc<Mutex<TensorData>>` for autograd.
+- **Model Architecture**: Instantiate the agent's LLM backbone using `te.TransformerBlock` configured for **Neuroplastic Transformer (NPT)** attention. Load weights via `py_load_safatensors_into_module` from `.safetensors` archives.
+- **Optimization & Training**: Use `te.Adam` or `te.SGD` for meta-training. Loss functions include `te.CrossEntropyLoss`, `te.MSELoss`. Implement the **Störmer–Verlet Strang-split integrator** for Hamiltonian energy conservation during wavefunction evolution.
+- **Parallel Inference**: Spin up the Tensor-Engine HTTP server (`cargo build --bin engine --features server`) to run concurrent agent evaluations via `POST /v1/chat/completions`.
+- **Serialization**: Persist agent states, model checkpoints, and archive metadata using SafeTensors + JSON/SQLite.
+
+## 📐 ARCHITECTURE & MODULES TO IMPLEMENT
+Structure the project as follows:
+
+dgm_engine/
+├── src/
+│   ├── lib.rs          # PyO3 bindings exposing DGM core
+│   ├── agent.py        # Self-referential agent class (Python)
+│   ├── archive.py      # Open-endedness & diversity manager
+│   ├── evaluator.py    # Benchmark harness (SWE-bench, Polyglot)
+│   └── tensor_backend.py # Tensor-Engine integration wrapper
+├── rust/
+│   ├── Cargo.toml      # maturin + openblas features
+│   └── src/            # Reuse Tensor-Engine core or symlink
+├── models/             # SafeTensors checkpoints & configs
+├── data/               # Benchmark subsets, agent diffs, logs
+└── server/             # Wrapper to launch engine HTTP endpoint
+
+
+## 📝 STEP-BY-STEP IMPLEMENTATION INSTRUCTIONS
+
+### 1. Tensor-Engine Backend Setup
+- Initialize a Rust workspace using `sycomix/Tensor-Engine` as a submodule or dependency.
+- Enable `openblas` and `server` features in `Cargo.toml`.
+- Create a Python wrapper (`tensor_backend.py`) that exposes:
+  - `load_model(path: str) -> te.TransformerBlock`
+  - `inference(messages: list, max_tokens: int, temperature: float) -> str`
+  - `train_step(loss_fn, optimizer, parameters)` using `te.Tensor.autograd()`
+  - `evolve_wavefunction(psi: te.Tensor, dt: float) -> te.Tensor` implementing the Störmer–Verlet integrator for $\Psi$ on $T^9$.
+- Ensure thread-safety for concurrent inference by leveraging the HTTP server endpoint or Rust-level `Arc<Mutex<>>`.
+
+### 2. Self-Referential Agent Class (`agent.py`)
+Implement a Python class that:
+- Stores its own source code as a string/AST and its current wavefunction state $\Psi$.
+- Has a `self_modify()` method that prompts itself to generate diffs (e.g., add tool-use wrappers, improve context-window management, insert peer-review steps).
+- Loads the Tensor-Engine LLM backbone via `te.TransformerBlock` for generation.
+- Maintains a `history` of past versions and applies safety checks before committing changes.
+- Exposes `run_task(task_id: str) -> dict` that executes its current code against a benchmark problem.
+- Integrates the **autonomous behavioral loop**: modulates `temperature` and `learning_rate` based on simulated dopamine (reward prediction error), serotonin (stability), ATP (compute budget), and boredom (novelty seeking).
+
+### 3. Open-Ended Archive Manager (`archive.py`)
+Implement a diversity-aware repository that:
+- Stores each generated agent version with metadata: `{id, version, source_code, benchmark_score, novelty_metric, timestamp, psi_amplitudes}`.
+- Uses a combination of **fitness** (SWE-bench/Polyglot pass rate) and **novelty** (code diff distance or embedding cosine similarity) to select parents for self-modification.
+- Implements the **9D Hilbert space-filling curve (Skilling algorithm)** for mapping agent states to memory indices, ensuring optimal locality and passing 14,133 assertions.
+- Implements a sliding window or reservoir sampling strategy to prevent archive bloat while preserving interesting stepping stones.
+- Logs all mutations in a traceable Git-like diff format for reproducibility.
+
+### 4. Self-Modification Loop
+Implement the core evolution loop matching Section 3/4 of arXiv:2505.22954v2
+
+```python
+while budget_remaining:
+    parents = archive.select_parents(n=K, method="open-ended")
+    for parent in parents:
+        modified_code = parent.self_modify(prompt_template="evolution_prompt_v1")
+        if safety_check(modified_code):
+            benchmark_results = evaluator.run_batch(modified_code, tasks_subset)
+            fitness = compute_fitness(benchmark_results)
+            novelty = archive.compute_novelty(modified_code)
+            archive.add_agent(
+                id=generate_id(),
+                code=modified_code,
+                score=fitness,
+                novelty=novelty,
+                parent_ids=[parent.id]
+            )
+```
+
+### 5. Benchmark Evaluation Harness (`evaluator.py`)
+- Integrate `SWE-bench` and `Polyglot` datasets (sampled for efficiency).
+- Use the Tensor-Engine HTTP server to parallelize inference across multiple worker processes.
+- Parse outputs, run test suites, and return structured metrics (`pass@1`, `cost`, `latency`).
+- Implement a reward model using `te.MSELoss` or `te.CrossEntropyLoss` if training a lightweight verifier on top of the Tensor-Engine backbone.
+- Track Hamiltonian energy conservation errors as a secondary validation metric for wavefunction integrity.
+
+### 6. Safety & Concurrency Requirements
+- **Sandbox execution**: Run each agent version in isolated Docker containers or Python subinterpreters.
+- **Diff validation**: Ensure self-modifications only alter predefined modules (e.g., `tools/`, `prompts/`, `workflow.py`).
+- **Rollback mechanism**: Archive must support reverting to any previous version if a mutation causes degradation or infinite loops.
+- **Post-Quantum Cryptography**: Sign all agent checkpoints and archive updates using **ML-KEM (Kyber-768)** for key encapsulation and **SPHINCS+-SHAKE-256f** for stateless hash-based signatures to ensure long-term archive authenticity and resistance to quantum attacks.
+
+## 🔧 TENSOR-ENGINE SPECIFIC DIRECTIVES
+- Use `te.Tensor.requires_grad = True` for any learnable components (e.g., NL-OOB slopes, adapter layers, $\Psi$ phase shifts).
+- When saving intermediate agents, use `model.save_state_dict_to_path("agent_v{N}.safetensors")`.
+- Leverage `TransformerBlock.forward_with_distance()` if implementing context-window compression or long-context management.
+- For the internal reward/model training loop, follow the `examples/train_nl_oob.py` pattern: define forward pass, compute loss via `te.CrossEntropyLoss()`, call `optimizer.step()`.
+- Implement the **Neuroplastic Transformer (NPT)** attention mechanism natively on the wavefunction $\Psi$, allowing attention weights to emerge from constructive/destructive interference patterns rather than fixed dot-product matrices.
+
+## 📤 EXPECTED OUTPUT FORMAT
+Return a complete, runnable project structure with:
+1. `Cargo.toml` and `pyproject.toml` (maturin config)
+2. Rust core bindings exposing `te.Tensor`, `te.TransformerBlock`, and inference endpoints
+3. Python implementation of `agent.py`, `archive.py`, `evaluator.py`, and `tensor_backend.py`
+4. Configuration files for SWE-bench/Polyglot sampling and Tensor-Engine HTTP server
+5. A `main.py` entry point that runs the full DGM evolution loop for a specified number of generations or until convergence
+6. Clear instructions for building, launching the inference server, and executing the self-improvement cycle
+
+## ✅ VALIDATION CRITERIA
+- [ ] Self-referential code modification loop implemented
+- [ ] Archive maintains both fitness and novelty metrics
+- [ ] Tensor-Engine `TransformerBlock` used as LLM backbone with SafeTensors I/O
+- [ ] Parallel evaluation via HTTP server or Rust multithreading
+- [ ] Benchmarks (SWE-bench/Polyglot) integrated with pass-rate tracking
+- [ ] Open-ended selection strategy prevents premature convergence
+- [ ] Sandbox safety and diff traceability enforced
+- [ ] Continuous wavefunction $\Psi$ evolution on $T^9$ with Störmer–Verlet integration
+- [ ] Neuroplastic Transformer (NPT) attention operating on wavefunction amplitudes
+- [ ] Autonomous behavioral loop (dopamine, serotonin, ATP, boredom) modulating inference parameters
+- [ ] Post-quantum cryptographic signing (ML-KEM/Kyber-768 + SPHINCS+-SHAKE-256f) for archive integrity
+- [ ] 9D Hilbert space-filling curve (Skilling algorithm) for memory locality

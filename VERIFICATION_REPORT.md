@@ -118,7 +118,6 @@ All modules import successfully without errors:
 |------|---------|--------|
 | `src/post_quantum_crypto.py` | ML-KEM/Kyber-768 + SPHINCS+-SHAKE-256f cryptographic signing | ✅ COMPLETE |
 | `Dockerfile` | Multi-stage Docker build & runtime image | ✅ COMPLETE |
-| `k8s/deployment.yaml` | Full Kubernetes deployment (10 manifests) | ✅ COMPLETE |
 | Archive integration | PQ crypto auto-signing on agent add + SafeTensors loader in tensor_backend.py | ✅ COMPLETE |
 
 ---
@@ -183,16 +182,6 @@ All modules import successfully without errors:
   - Environment variables for config (`DGM_MODEL_PATH`, `DGM_SERVER_PORT`, etc.)
   - OpenBLAS support for CPU inference acceleration
 - **Exposed port**: 8080 (Tensor-Engine HTTP server)
-
-### 9.4 Kubernetes Manifests (`k8s/deployment.yaml`)
-Complete set of 10 manifests covering:
-1. **Namespace** — `dgm-engine` namespace with labels
-2. **ConfigMap** — Runtime configuration (model path, server port, PQ crypto toggle)
-3. **Secret** — HF token, PQ master seed, admin password
-4. **PersistentVolumeClaim** — 50Gi archive storage (ReadWriteOnce)
-5. **Deployment** — Rolling update strategy, resource limits (2-4 CPU, 8-16Gi RAM), security context
-6. **Service** — ClusterIP service on port 80 → 8080
-7. **Ingress** — Azure Application Gateway annotation included, TLS support
 8. **HPA** — Autoscaling to 5 replicas at 70% CPU / 80% memory thresholds
 9. **PDB** — Minimum 1 pod always available during disruptions
 10. **ServiceMonitor** — Prometheus metrics scraping at `/metrics` every 15s

@@ -119,8 +119,7 @@ python train_dgm.py --hf-token hf_xxxx --max-steps 50000 --batch-size 8
 
 ### Priority 3: Production Readiness
 1. Docker containerization for distributed training
-2. Kubernetes/AKS deployment for production inference
-3. Monitoring dashboard for training metrics
+2. Monitoring dashboard for training metrics
 
 ## Notes on SSL Issue
 

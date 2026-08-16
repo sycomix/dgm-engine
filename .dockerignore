@@ -1,0 +1,89 @@
+# Git
+.git/
+**/.git/
+.gitignore
+
+# Rust build outputs (MUST be excluded to avoid file locking issues)
+**/target/
+**/dist/
+**/wheels/
+**/*.so
+**/*.pyd
+**/*.dylib
+
+# Python virtual environments
+/venv/
+/.venv/
+**/venv/
+**/.venv/
+**/env/
+**/envs/
+
+# Python caches
+**/__pycache__/
+**/*.pyc
+**/*.pyo
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+**/.ruff/
+**/maturin/
+
+# IDE and editor files
+**/.idea/
+**/.vs/
+**/.vscode/
+**/.*.sw?
+**/.mwx/
+
+# Large local artifacts
+**/OpenBLAS-0.3.30-x64-64/
+**/OpenBLAS-*/
+**/data/
+**/tmp/
+**/temp/
+**/criterion/
+**/logs/
+**/site/
+**/swebench.egg-info/
+**/SWE-bench/
+
+# Large model weights and data files
+**/*.pth
+**/*.safetensors
+**/*.bin
+**/*.pt
+**/*.onnx
+**/*.tflite
+**/original/
+**/com.del.*.tgz
+**/unity-tensor-engine.zip
+
+# Test and benchmark outputs
+**/test_output*
+**/compile_errors*
+**/rollout-*.jsonl
+**/tmp_keys*
+**/_tmp*
+
+# Documentation and non-essential
+**/docs/
+**/mkdocs.yml
+**/site/
+**/NLOOB.pdf
+
+# Docker
+**/Dockerfile*
+**/docker-compose*
+**/Dockerfile.debian
+
+# Caches
+**/.cache/
+**/node_modules/
+
+# Windows
+**/Thumbs.db
+**/Desktop.ini
+
+# Mac
+**/.DS_Store
