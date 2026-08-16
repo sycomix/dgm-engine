@@ -9,7 +9,9 @@ The training loop is REAL, not simulated:
 - Cross-entropy loss is computed from those logits and backpropagated with
   real autograd; the Adam optimizer actually updates real model weights.
 - Validation loss / perplexity are computed from real forward passes.
-- Checkpoints serialize the actual learned weights.
+- Checkpoints serialize the actual learned weights to SafeTensors
+  (`.safetensors`) with sidecar JSON metadata, and can be resumed with
+  ``--resume``.
 
 Integrates:
 - HuggingFace streaming data loader (reasoning-corpus-4K-5M-v1)
@@ -42,6 +44,17 @@ try:
 except ImportError:  # pragma: no cover
     np = None
     NUMPY_AVAILABLE = False
+
+# SafeTensors serialization for checkpoints (the format the Tensor-Engine
+# Rust side reads/writes via its `safe_tensors` feature).
+try:
+    from safetensors.numpy import save_file as _st_save_file
+    from safetensors.numpy import load_file as _st_load_file
+    SAFETENSORS_AVAILABLE = True
+except ImportError:  # pragma: no cover
+    _st_save_file = None
+    _st_load_file = None
+    SAFETENSORS_AVAILABLE = False
 
 # Try to import dataset loading utilities
 try:
@@ -404,6 +417,9 @@ class RustModelBackend:
 
         self.vocab_size = vocab_size
         self.d_model = d_model
+        self.d_ff = d_ff
+        self.num_layers = num_layers
+        self.num_heads = num_heads
         self.max_seq_len = max_seq_len
         self.lr = lr
         self.input_scale = input_scale
@@ -560,6 +576,22 @@ class RustModelBackend:
 
     def num_parameters(self) -> int:
         return sum(len(p.get_data()) for p in self._params)
+
+    def load_parameters(self, state: Dict[str, Any]) -> None:
+        """Restore weights from a checkpoint dict (keys ``p0..pN``).
+
+        Must be called on a model built with the same architecture (d_model,
+        d_ff, num_layers, num_heads, max_seq_len, vocab_size) as the checkpoint.
+        """
+        if len(state) != len(self._params):
+            raise ValueError(
+                f"checkpoint has {len(state)} tensors but model has {len(self._params)}"
+            )
+        for i, p in enumerate(self._params):
+            key = f"p{i}"
+            if key not in state:
+                raise KeyError(f"checkpoint is missing tensor '{key}'")
+            p.set_data([float(v) for v in state[key]])
 
     @property
     def optimizer_step(self) -> int:
@@ -880,6 +912,17 @@ class NumpyModelBackend:
 
     def num_parameters(self) -> int:
         return int(sum(v.size for v in self.params.values()))
+
+    def load_parameters(self, state: Dict[str, Any]) -> None:
+        """Restore weights from a checkpoint dict (named tensors)."""
+        for k, v in state.items():
+            if k not in self.params:
+                raise KeyError(f"checkpoint has unexpected tensor '{k}'")
+            self.params[k] = np.asarray(v, dtype=np.float64)
+        self._moments = {k: np.zeros_like(v) for k, v in self.params.items()}
+        self._velocities = {k: np.zeros_like(v) for k, v in self.params.items()}
+        self._grads = {}
+        self._optim_step = 0
 
     @property
     def optimizer_step(self) -> int:
@@ -1315,18 +1358,23 @@ class DGMTrainer:
     # ── checkpointing ─────────────────────────────────────────────────────
 
     def _save_checkpoint(self, step: int) -> str:
-        """Save the REAL learned weights plus training metadata."""
+        """Save the REAL learned weights (SafeTensors) plus training metadata."""
         checkpoint_dir = Path("data/checkpoints")
         checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
-        weights_path = checkpoint_dir / f"checkpoint_step_{step}.npz"
+        weights_path = checkpoint_dir / f"checkpoint_step_{step}.safetensors"
         meta_path = checkpoint_dir / f"checkpoint_step_{step}.json"
 
         weights = self.backend.parameters()
-        if NUMPY_AVAILABLE:
-            np.savez(weights_path, **{k: np.asarray(v, dtype=np.float32) for k, v in weights.items()})
+        if SAFETENSORS_AVAILABLE:
+            st = {k: np.asarray(v, dtype=np.float32) for k, v in weights.items()}
+            _st_save_file(st, str(weights_path))
+        elif NUMPY_AVAILABLE:  # pragma: no cover
+            np.savez(weights_path.with_suffix(".npz"), **{k: np.asarray(v, dtype=np.float32) for k, v in weights.items()})
+            weights_path = weights_path.with_suffix(".npz")
         else:  # pragma: no cover
-            json.dump({k: list(v) for k, v in weights.items()}, open(weights_path, "w"))
+            json.dump({k: list(v) for k, v in weights.items()}, open(weights_path.with_suffix(".json"), "w"))
+            weights_path = weights_path.with_suffix(".json")
 
         metadata = {
             "step": step,
@@ -1338,12 +1386,56 @@ class DGMTrainer:
             "max_seq_len": self.max_seq_len,
             "vocab_size": ByteTokenizer.VOCAB_SIZE,
             "wavefunction_dim": self.wavefunction_dim,
+            "wavefunction_state": self.wavefunction.amplitudes,
+            "d_model": self.backend.d_model,
+            "d_ff": self.backend.d_ff,
+            "num_layers": self.backend.num_layers,
+            "num_heads": self.backend.num_heads,
         }
         with open(meta_path, "w") as f:
             json.dump(metadata, f, indent=2)
 
         print(f"\nCheckpoint saved at step {step} (weights: {weights_path})")
         return str(weights_path)
+
+    def load_checkpoint(self, path: str) -> Dict[str, Any]:
+        """Load REAL learned weights from a SafeTensors checkpoint.
+
+        Also loads the matching JSON metadata when present and seeds the
+        wavefunction with the checkpoint's amplitude snapshot.
+        """
+        ckpt = Path(path)
+        if not ckpt.exists():
+            raise FileNotFoundError(f"Checkpoint not found: {ckpt}")
+
+        if ckpt.suffix == ".safetensors" and SAFETENSORS_AVAILABLE:
+            state = _st_load_file(str(ckpt))
+            state = {k: np.asarray(v, dtype=np.float32) for k, v in state.items()}
+        elif ckpt.suffix == ".npz" and NUMPY_AVAILABLE:  # pragma: no cover
+            state = dict(np.load(ckpt))
+        else:  # pragma: no cover
+            with open(ckpt) as f:
+                state = json.load(f)
+
+        self.backend.load_parameters(state)
+
+        meta: Dict[str, Any] = {}
+        meta_path = ckpt.with_suffix(".json")
+        if meta_path.exists():
+            with open(meta_path) as f:
+                meta = json.load(f)
+
+        if "wavefunction_state" in meta:
+            try:
+                amps = [[float(a[0]), float(a[1])] for a in meta["wavefunction_state"]]
+                if len(amps) == self.wavefunction_dim:
+                    self.wavefunction = WavefunctionState(amplitudes=amps, dimension=self.wavefunction_dim)
+                    self.wavefunction.normalize()
+            except Exception:
+                pass
+
+        print(f"Checkpoint loaded from {ckpt} (backend weights restored)")
+        return meta
 
 
 # ─── Quick Test Training Script ──────────────────────────────────────────
@@ -1521,6 +1613,24 @@ if __name__ == "__main__":
         default=None,
         help="After training, sample from the model given this prompt",
     )
+    parser.add_argument(
+        "--resume",
+        type=str,
+        default=None,
+        help="Path to a .safetensors checkpoint to load before training",
+    )
+    parser.add_argument(
+        "--save-interval",
+        type=int,
+        default=500,
+        help="Save a SafeTensors checkpoint every N batches (default: 500)",
+    )
+    parser.add_argument(
+        "--val-interval",
+        type=int,
+        default=1000,
+        help="Run validation every N batches (default: 1000)",
+    )
 
     args = parser.parse_args()
 
@@ -1559,7 +1669,12 @@ if __name__ == "__main__":
         num_heads=args.num_heads,
         max_seq_len=args.max_seq_len,
         seed=args.seed,
+        save_interval=args.save_interval,
+        val_interval=args.val_interval,
     )
+
+    if args.resume:
+        trainer.load_checkpoint(args.resume)
 
     result = trainer.run()
 
