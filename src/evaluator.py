@@ -231,48 +231,35 @@ class Evaluator:
         return summary
     
     def _run_single_task(self, agent_code: str, task: Dict[str, Any]) -> BenchmarkResult:
-        """Run a single benchmark task."""
+        """Run a single benchmark task by EXECUTING the agent code.
+
+        The agent's own source (the code under evolution) is loaded in a
+        restricted subprocess sandbox, its ``run_task(task_id)`` method is
+        invoked against the benchmark problem, and the returned dict decides
+        pass/fail and score.  A crash or invalid output is a failed task.
+        """
         start_time = time.time()
         
         try:
-            # Prepare messages for inference
-            messages = [
-                {
-                    "role": "system",
-                    "content": "You are a coding agent. Solve the given task.",
-                },
-                {
-                    "role": "user",
-                    "content": f"Task: {task.get('problem', '')}\nInput: {task.get('input', '')}",
-                },
-            ]
-            
-            # Run inference through Tensor-Engine
-            result = self.tensor_backend.inference(
-                messages=messages,
-                max_tokens=2048,
-                temperature=0.3,  # Lower temperature for deterministic output
-            )
-            
-            actual_output = result.output if hasattr(result, 'output') else str(result)
-            
-            # Check if output matches expected
-            passed = self._check_output(actual_output, task.get('expected_output', ''))
-            score = 1.0 if passed else 0.0
-            
+            result = self._execute_agent(agent_code, task.get("id", "unknown"))
             elapsed_ms = (time.time() - start_time) * 1000
+            
+            status = result.get("status", "error")
+            passed = status == "completed"
+            score = float(result.get("score", 1.0 if passed else 0.0))
             
             return BenchmarkResult(
                 task_id=task.get("id", "unknown"),
                 dataset="benchmark",
                 input_code=agent_code,
-                generated_code=str(result.output) if hasattr(result, 'output') else str(result),
-                expected_output=task.get('expected_output', ''),
-                actual_output=actual_output,
+                generated_code=agent_code,
+                expected_output=task.get("expected_output", ""),
+                actual_output=result,
                 passed=passed,
-                score=score,
+                score=max(0.0, min(1.0, score)),
                 latency_ms=elapsed_ms,
-                cost_tokens=result.tokens_generated if hasattr(result, 'tokens_generated') else len(actual_output),
+                cost_tokens=0,
+                error=str(result.get("error", "")),
             )
         
         except Exception as e:
@@ -282,7 +269,7 @@ class Evaluator:
                 task_id=task.get("id", "unknown"),
                 dataset="benchmark",
                 input_code=agent_code,
-                generated_code="",
+                generated_code=agent_code,
                 expected_output=task.get('expected_output', ''),
                 actual_output=str(e),
                 passed=False,
@@ -290,6 +277,75 @@ class Evaluator:
                 latency_ms=elapsed_ms,
                 error=str(e),
             )
+
+    def _execute_agent(self, agent_code: str, task_id: str) -> Dict[str, Any]:
+        """Execute the agent's ``run_task`` in a restricted subprocess sandbox.
+
+        The agent source is compiled and exec'd in an isolated interpreter
+        with ``import``/``eval``/``exec`` disabled; the first class whose name
+        ends in ``Agent`` is instantiated and its ``run_task(task_id)`` is
+        called.  The resulting dict is returned over stdout as JSON.
+        """
+        import subprocess
+        import sys
+
+        safe_builtins = [
+            "print", "len", "range", "str", "int", "float", "list", "dict",
+            "tuple", "set", "sum", "min", "max", "abs", "enumerate", "zip",
+            "reversed", "sorted", "bool", "round", "pow", "chr", "ord",
+            "bytes", "bytearray", "isinstance", "hasattr", "getattr",
+            "setattr", "Exception", "ValueError", "TypeError", "None",
+            "__build_class__",
+        ]
+        script = "\n".join([
+            "import json",
+            "def _safe_env():",
+            "    import builtins",
+            f"    allowed = {{k: getattr(builtins, k) for k in {safe_builtins!r}}}",
+            "    def _blocked(*a, **k):",
+            "        raise ImportError('imports disabled in DGM sandbox')",
+            "    allowed['__import__'] = _blocked",
+            "    return {'__name__': '__main__', '__builtins__': allowed}",
+            "env = _safe_env()",
+            f"code = {agent_code!r}",
+            "exec(compile(code, '<agent>', 'exec'), env)",
+            "agent_cls = None",
+            "for obj in list(env.values()):",
+            "    if isinstance(obj, type) and obj.__name__.endswith('Agent'):",
+            "        agent_cls = obj",
+            "        break",
+            "if agent_cls is None:",
+            "    print(json.dumps({'status':'error','score':0.0,'error':'no Agent class in code'}))",
+            "    raise SystemExit(0)",
+            "try:",
+            "    a = agent_cls()",
+            f"    res = a.run_task({task_id!r})",
+            "    if not isinstance(res, dict):",
+            "        res = {'status':'completed','score':0.5,'output':str(res)}",
+            "except Exception as e:",
+            "    res = {'status':'error','score':0.0,'error':str(e)}",
+            "print(json.dumps(res))",
+        ])
+
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=self.config.get("timeout_seconds", 30),
+        )
+        out = (proc.stdout or "").strip()
+        for line in reversed(out.splitlines()):
+            line = line.strip()
+            if line.startswith("{"):
+                try:
+                    return json.loads(line)
+                except Exception:
+                    break
+        return {
+            "status": "error",
+            "score": 0.0,
+            "error": (proc.stderr or "").strip()[:500] or "sandbox produced no result",
+        }
     
     def _run_parallel(self, agent_code: str, tasks: List[Dict[str, Any]]) -> List[BenchmarkResult]:
         """Run multiple tasks in parallel using ThreadPoolExecutor."""

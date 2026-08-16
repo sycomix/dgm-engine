@@ -144,7 +144,7 @@ def run_evolution_loop(
             # Add to archive
             import uuid
             agent_id = str(uuid.uuid4())[:8]
-            
+
             record = archive_manager.add_agent(
                 id=agent_id,
                 code=agent.source_code,
@@ -152,7 +152,17 @@ def run_evolution_loop(
                 novelty=novelty,
                 parent_ids=[p.id for p in parents if p],
             )
-            
+
+            # Persist the agent's model state to SafeTensors (task.txt directive:
+            # save intermediate agents as agent_v{N}.safetensors).
+            checkpoint_path = None
+            try:
+                checkpoint_path = f"data/agent_checkpoints/agent_v{record.version}.safetensors"
+                tensor_backend.save_checkpoint(checkpoint_path)
+                print(f"  Agent checkpoint saved: {checkpoint_path}")
+            except Exception as ckpt_e:
+                print(f"  Warning: failed to save agent checkpoint: {ckpt_e}")
+
             # Log generation results
             gen_result = {
                 "generation": generation,
@@ -162,6 +172,7 @@ def run_evolution_loop(
                 "novelty": novelty,
                 "pass_rate": summary.pass_rate,
                 "avg_latency_ms": summary.avg_latency_ms,
+                "checkpoint_path": checkpoint_path,
             }
             evolution_log.append(gen_result)
         
@@ -230,8 +241,14 @@ def main():
     parser.add_argument(
         "--backend",
         choices=["rust", "python"],
-        default="python",
-        help="Backend to use (default: python)",
+        default="rust",
+        help="Backend to use (default: rust)",
+    )
+    parser.add_argument(
+        "--model-path",
+        type=str,
+        default="data/checkpoints/checkpoint_step_1000.safetensors",
+        help="SafeTensors checkpoint for the agent LLM backbone (default: trained real-data checkpoint)",
     )
     parser.add_argument(
         "--server-url",
@@ -249,10 +266,15 @@ def main():
         "selection_method": args.selection_method,
         "backend": {
             "backend": args.backend,
-            "num_layers": 12,
-            "num_heads": 12,
-            "hidden_size": 768,
-            "max_tokens": 2048,
+            "model_path": args.model_path,
+            # Matches the trained checkpoint arch (checkpoint_step_1000).
+            "d_model": 64,
+            "d_ff": 256,
+            "num_layers": 2,
+            "num_heads": 4,
+            "max_seq_len": 128,
+            "vocab_size": 257,
+            "max_tokens": 512,
             "temperature": 0.7,
         },
         "evaluator": {

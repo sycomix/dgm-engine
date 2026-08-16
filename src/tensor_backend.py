@@ -11,9 +11,23 @@ Provides high-level Python API for:
 import json
 import os
 import time
+import math
+import struct
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 from dataclasses import dataclass, field
+
+try:
+    import numpy as np
+    NUMPY_AVAILABLE = True
+except ImportError:  # pragma: no cover
+    NUMPY_AVAILABLE = False
+
+try:
+    from safetensors.numpy import save_file as _st_save_file, load_file as _st_load_file
+    SAFETENSORS_AVAILABLE = True
+except ImportError:  # pragma: no cover
+    SAFETENSORS_AVAILABLE = False
 
 try:
     import dgm_engine as te
@@ -40,6 +54,15 @@ class TrainingResult:
     gradient_norm: float
     parameters_updated: int
     duration_ms: float
+
+
+# numpy dtype name -> safetensors dtype string
+_NP_TO_SAFE = {
+    'float32': 'f32', 'float64': 'f64', 'float16': 'f16',
+    'int8': 'i8', 'int16': 'i16', 'int32': 'i32', 'int64': 'i64',
+    'uint8': 'u8', 'uint16': 'u16', 'uint32': 'u32', 'uint64': 'u64',
+    'bool': 'u8',
+}
 
 
 class SafeTensorsLoader:
@@ -99,13 +122,14 @@ class SafeTensorsLoader:
             if header_len > 1024 * 1024 * 1024:
                 raise ValueError(f"Invalid SafeTensors file: header too large ({header_len} bytes)")
             
-            # Read JSON header
+            # Read JSON header (header length includes any 8-byte alignment
+            # padding, so strip trailing NUL/space bytes before parsing).
             header_bytes = f.read(header_len)
             if len(header_bytes) < header_len:
                 raise ValueError("Invalid SafeTensors file: truncated header")
             
             try:
-                json_header = json.loads(header_bytes.decode('utf-8'))
+                json_header = json.loads(header_bytes.rstrip(b'\x00 ').decode('utf-8'))
             except json.JSONDecodeError as e:
                 raise ValueError(f"Invalid SafeTensors JSON header: {e}")
         
@@ -175,7 +199,7 @@ class SafeTensorsLoader:
                 if len(data_bytes) < total_elements * element_size:
                     raise ValueError(f"Truncated tensor '{tensor_name}': expected {total_elements * element_size} bytes, got {len(data_bytes)}")
                 
-                result[tensor_name] = data
+                result[tensor_name] = data_bytes
             
             return result
     
@@ -210,24 +234,14 @@ class SafeTensorsLoader:
         for dim in shape:
             total_elements *= dim
         
-        # Read the tensor data from file
-        offset = header_info['header_size']
-        # Find offset of this tensor by summing sizes of preceding tensors
-        current_offset = offset
-        for name, info in tensors_meta.items():
-            if name == tensor_name:
-                break
-            if isinstance(info, dict):
-                t_shape = tuple(info.get('shape', []))
-                t_dtype = cls.DTYPE_MAP.get(info.get('dtype', 'f32'))
-                if t_dtype:
-                    current_offset += 1
-                    for d in t_shape:
-                        current_offset *= d
-                    current_offset += info.get('data_offsets', [0, 0])[1]
-        
+        # SafeTensors records each tensor's data_offsets relative to the start
+        # of the data section (i.e. right after the JSON header), so the tensor
+        # can be located directly without summing preceding tensors.
+        data_offsets = tensor_info.get('data_offsets', [0, 0])
+        data_start = header_info['header_size'] + data_offsets[0]
+
         with open(file_path, 'rb') as f:
-            f.seek(current_offset)
+            f.seek(data_start)
             data_bytes = f.read(total_elements * element_size)
         
         return {
@@ -270,7 +284,8 @@ class SafeTensorsLoader:
                     shape = (len(tdata),)
                 else:
                     shape = (1,)
-                dtype_str = getattr(tdata, 'dtype', 'f32') or 'f32'
+                np_dtype = getattr(tdata, 'dtype', None)
+                dtype_str = _NP_TO_SAFE.get(str(np_dtype)) if np_dtype is not None else 'f32'
                 data_bytes = tdata.tobytes() if hasattr(tdata, 'tobytes') else bytes(tdata)
             
             tensor_info[name] = {
@@ -287,23 +302,259 @@ class SafeTensorsLoader:
         header_dict.update(tensor_info)
         
         header_json = json.dumps(header_dict).encode('utf-8')
-        
-        # Pad header to 8-byte alignment (required by some implementations)
-        padding_needed = (8 - len(header_json) % 8) % 8
-        if padding_needed:
-            header_json += b' ' * padding_needed
-        
+
+        # Pad the JSON header to an 8-byte boundary.  The padding bytes count
+        # toward the declared header length, so readers can seek straight to
+        # the tensor data section (header_size = 8 + header_len).
+        padding = (8 - len(header_json) % 8) % 8
+        header_len = len(header_json) + padding
+
         with open(output_path, 'wb') as f:
-            # Write header length
-            f.write(struct.pack('<Q', len(header_json)))
+            # Write header length (JSON + padding)
+            f.write(struct.pack('<Q', header_len))
             # Write JSON header
             f.write(header_json)
-            # Pad to 8-byte boundary
-            f.write(b'\x00' * ((8 - len(header_json) % 8) % 8))
+            # Zero-pad to the 8-byte boundary
+            f.write(b'\x00' * padding)
             # Write tensor data
             f.write(raw_data)
         
         return str(output_path)
+
+
+class RustGenerationModel:
+    """Real autoregressive language model on the Tensor-Engine Rust backend.
+
+    Architecture (identical to the trained model in train_dgm.py):
+    byte-embedding -> sinusoidal position encodings -> N TransformerBlocks
+    -> output projection -> next-byte sampling.  Weights are restored from a
+    train_dgm.py checkpoint (.safetensors with ``p0..pN`` tensors plus a
+    sidecar ``.json`` describing the architecture).
+
+    The engine has no text-generation API, so generation is implemented here:
+    the prompt is encoded to byte ids, each step runs one forward pass and
+    samples the next byte from the real logits.
+    """
+
+    PAD = 256
+    VOCAB_SIZE = 257
+
+    def __init__(
+        self,
+        vocab_size: int = 257,
+        d_model: int = 64,
+        d_ff: int = 256,
+        num_layers: int = 2,
+        num_heads: int = 4,
+        max_seq_len: int = 128,
+    ):
+        if RUST_BINDINGS_AVAILABLE:
+            if d_model % num_heads != 0:
+                raise ValueError(f"d_model ({d_model}) must be divisible by num_heads ({num_heads})")
+            self.vocab_size = vocab_size
+            self.d_model = d_model
+            self.d_ff = d_ff
+            self.num_layers = num_layers
+            self.num_heads = num_heads
+            self.max_seq_len = max_seq_len
+
+            self.embed = te.Linear(vocab_size, d_model, False)
+            self.blocks = [te.TransformerBlock(d_model, d_ff, num_heads) for _ in range(num_layers)]
+            self.proj = te.Linear(d_model, vocab_size, True)
+
+            self._params = list(self.embed.parameters())
+            for blk in self.blocks:
+                self._params.extend(blk.parameters())
+            self._params.extend(self.proj.parameters())
+
+            # Precompute sinusoidal positional encodings [max_seq_len, d_model]
+            self._pe_flat: List[float] = []
+            for pos in range(max_seq_len):
+                for d in range(d_model):
+                    freq = pos / (10000.0 ** (2 * (d // 2) / d_model))
+                    self._pe_flat.append(math.sin(freq) if d % 2 == 0 else math.cos(freq))
+        else:
+            raise RuntimeError("RustGenerationModel requires the Rust bindings.")
+
+    # ── tokenization ──────────────────────────────────────────────────────
+
+    @staticmethod
+    def encode(text: str, max_len: int) -> List[int]:
+        """Encode text to a fixed-length list of byte ids (right-padded)."""
+        raw = list(text.encode("utf-8", errors="replace"))[:max_len]
+        if len(raw) < max_len:
+            raw = raw + [RustGenerationModel.PAD] * (max_len - len(raw))
+        return raw
+
+    @staticmethod
+    def decode(ids: List[int]) -> str:
+        """Decode a list of byte ids back to text (padding stripped)."""
+        return bytes(i for i in ids if i != RustGenerationModel.PAD).decode("utf-8", errors="replace")
+
+    # ── forward / generation ──────────────────────────────────────────────
+
+    def _onehot(self, indices: List[int], n_classes: int) -> Any:
+        data = [0.0] * (len(indices) * n_classes)
+        for i, ix in enumerate(indices):
+            data[i * n_classes + ix] = 1.0
+        return te.Tensor(data, [len(indices), n_classes])
+
+    def forward(self, token_ids: List[List[int]]) -> Any:
+        """Forward pass -> logits tensor [B, max_seq_len, vocab_size]."""
+        B = len(token_ids)
+        S = self.max_seq_len
+        D = self.d_model
+
+        flat = [t for row in token_ids for t in row]
+        x = self.embed.forward(self._onehot(flat, self.vocab_size)).reshape([B, S, D])
+        pe = te.Tensor(self._pe_flat * B, [B, S, D])
+        x = x.add(pe)
+        for blk in self.blocks:
+            x = blk.forward(x)
+        logits = self.proj.forward(x.reshape([B * S, D])).reshape([B, S, self.vocab_size])
+        return logits
+
+    def predict_next(self, window: List[int], temperature: float = 0.8) -> int:
+        """Sample the next byte id from the real model output."""
+        window = list(window[-self.max_seq_len:])
+        if len(window) < self.max_seq_len:
+            window = [self.PAD] * (self.max_seq_len - len(window)) + window
+
+        logits = self.forward([window])
+        data = logits.get_data()
+        last_logits = data[-self.vocab_size:]
+
+        if temperature <= 0.0:
+            return int(max(range(self.vocab_size), key=lambda v: last_logits[v]))
+        logits_t = [x / temperature for x in last_logits]
+        m = max(logits_t)
+        exps = [math.exp(x - m) for x in logits_t]
+        total = sum(exps)
+        probs = [e / total for e in exps]
+
+        import random as _rng
+        r = _rng.random()
+        acc = 0.0
+        for i, p in enumerate(probs):
+            acc += p
+            if r <= acc:
+                return i
+        return len(probs) - 1
+
+    def generate(self, prompt: str, max_tokens: int = 2048, temperature: float = 0.7) -> str:
+        """Generate text autoregressively from the real model."""
+        ids = self.encode(prompt[: self.max_seq_len - 1], self.max_seq_len - 1)
+        ids = [i for i in ids if i != self.PAD]
+        out: List[int] = []
+        for _ in range(max(1, int(max_tokens))):
+            nxt = self.predict_next(ids, temperature)
+            if nxt == self.PAD:
+                break
+            ids.append(nxt)
+            out.append(nxt)
+            if len(ids) > self.max_seq_len:
+                ids = ids[-self.max_seq_len:]
+        return self.decode(out)
+
+    def num_parameters(self) -> int:
+        return sum(len(p.get_data()) for p in self._params)
+
+    def parameters(self) -> List[Any]:
+        return list(self._params)
+
+    # ── persistence (real weights, SafeTensors) ───────────────────────────
+
+    def load_checkpoint(self, path: str) -> Dict[str, Any]:
+        """Load real weights + architecture from a train_dgm.py checkpoint.
+
+        The .safetensors file holds ``p0..pN`` float32 tensors in the same
+        order as ``embed -> blocks -> proj`` parameters; the sidecar .json
+        carries the architecture (d_model, d_ff, num_layers, num_heads,
+        max_seq_len, vocab_size).
+        """
+        path = str(path)
+        json_path = path + ".json"
+        if not os.path.exists(json_path):
+            # Sidecar JSON is named by replacing the extension (checkpoint_step_1000.json).
+            stripped = path[:-len(".safetensors")] if path.endswith(".safetensors") else path
+            alt = stripped + ".json"
+            if os.path.exists(alt):
+                json_path = alt
+        if not os.path.exists(json_path):
+            raise FileNotFoundError(f"Checkpoint metadata not found: {json_path}")
+        with open(json_path, "r") as f:
+            meta = json.load(f)
+
+        self.vocab_size = int(meta.get("vocab_size", self.VOCAB_SIZE))
+        self.max_seq_len = int(meta.get("max_seq_len", self.max_seq_len))
+        self.d_model = int(meta.get("d_model", self.d_model))
+        self.d_ff = int(meta.get("d_ff", self.d_ff))
+        self.num_layers = int(meta.get("num_layers", self.num_layers))
+        self.num_heads = int(meta.get("num_heads", self.num_heads))
+        if self.d_model % self.num_heads != 0:
+            raise ValueError(f"Checkpoint d_model ({self.d_model}) not divisible by num_heads ({self.num_heads})")
+
+        self.embed = te.Linear(self.vocab_size, self.d_model, False)
+        self.blocks = [te.TransformerBlock(self.d_model, self.d_ff, self.num_heads) for _ in range(self.num_layers)]
+        self.proj = te.Linear(self.d_model, self.vocab_size, True)
+        self._params = list(self.embed.parameters())
+        for blk in self.blocks:
+            self._params.extend(blk.parameters())
+        self._params.extend(self.proj.parameters())
+
+        self._pe_flat = []
+        for pos in range(self.max_seq_len):
+            for d in range(self.d_model):
+                freq = pos / (10000.0 ** (2 * (d // 2) / self.d_model))
+                self._pe_flat.append(math.sin(freq) if d % 2 == 0 else math.cos(freq))
+
+        state = self._read_safetensors(path)
+        if len(state) != len(self._params):
+            raise ValueError(
+                f"checkpoint has {len(state)} tensors but model has {len(self._params)}"
+            )
+        for i, p in enumerate(self._params):
+            key = f"p{i}"
+            if key not in state:
+                raise KeyError(f"checkpoint is missing tensor '{key}'")
+            p.set_data([float(v) for v in state[key]])
+
+        return {"tensors": len(state), "arch": {
+            "vocab_size": self.vocab_size, "d_model": self.d_model, "d_ff": self.d_ff,
+            "num_layers": self.num_layers, "num_heads": self.num_heads,
+            "max_seq_len": self.max_seq_len,
+        }}
+
+    def save_state_dict(self, path: str) -> str:
+        """Save real weights to a .safetensors archive (p0..pN, f32)."""
+        path = str(path)
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        tensors = {f"p{i}": np.asarray(p.get_data(), dtype=np.float32) for i, p in enumerate(self._params)}
+        if SAFETENSORS_AVAILABLE:
+            from safetensors.numpy import save_file
+            save_file(tensors, path)
+        else:
+            raise RuntimeError("safetensors is required to save RustGenerationModel weights")
+        return f"state saved to {path} (Rust generation model)"
+
+    @staticmethod
+    def _read_safetensors(path: str) -> Dict[str, List[float]]:
+        """Read a .safetensors file into {name: flat f32 list}."""
+        if SAFETENSORS_AVAILABLE:
+            from safetensors.numpy import load_file
+            data = load_file(path)
+            return {k: list(v.astype("float32").reshape(-1)) for k, v in data.items()}
+        # Fallback: built-in pure-Python parser.
+        loaded = SafeTensorsLoader.load_tensors(path)
+        out: Dict[str, List[float]] = {}
+        for name, info in loaded.get("_tensor_info", {}).items():
+            if not isinstance(info, dict):
+                continue
+            data_bytes = loaded.get(name)
+            if data_bytes is None:
+                continue
+            out[name] = [struct.unpack("<f", data_bytes[i:i + 4])[0] for i in range(0, len(data_bytes), 4)]
+        return out
 
 
 class TensorBackend:
@@ -337,24 +588,27 @@ class TensorBackend:
             self._init_python_fallback()
     
     def _init_rust_backend(self):
-        """Initialize Rust PyO3 bindings.
-        
-        Uses the real Tensor-Engine API:
-        - TransformerBlock(d_model, d_ff, num_heads, kv_heads=None, use_rope=False, llama_style=False, llama_bias=True)
-        - Adam(lr=0.001, beta1=0.9, beta2=0.999, eps=1e-8)
+        """Initialize the Rust generation model.
+
+        Builds the real byte-level generator (embed -> TransformerBlocks ->
+        output projection) and, when a ``model_path`` is configured, restores
+        its weights from a train_dgm.py SafeTensors checkpoint.
         """
         try:
-            # TransformerBlock uses d_model/d_ff, not num_layers/hidden_size
-            self._model = te.TransformerBlock(
-                d_model=self.config["hidden_size"],
-                d_ff=self.config.get("ff_size", self.config["hidden_size"] * 4),
-                num_heads=self.config["num_heads"],
-                kv_heads=None,
-                use_rope=False,
-                llama_style=False,
-                llama_bias=True,
+            self._model = RustGenerationModel(
+                vocab_size=int(self.config.get("vocab_size", RustGenerationModel.VOCAB_SIZE)),
+                d_model=int(self.config.get("hidden_size", self.config.get("d_model", 64))),
+                d_ff=int(self.config.get("ff_size", self.config.get("d_ff", 256))),
+                num_layers=int(self.config.get("num_layers", 2)),
+                num_heads=int(self.config.get("num_heads", 4)),
+                max_seq_len=int(self.config.get("max_seq_len", 128)),
             )
-            
+
+            model_path = self.config.get("model_path")
+            if model_path and os.path.exists(model_path):
+                info = self._model.load_checkpoint(model_path)
+                print(f"Loaded trained checkpoint ({info['tensors']} tensors, arch={info['arch']})")
+
             # Adam takes individual parameters, not a tuple for betas
             self._optimizer = te.Adam(
                 lr=0.001,
@@ -362,19 +616,20 @@ class TensorBackend:
                 beta2=0.999,
                 eps=1e-8,
             )
-            
+
             # Tensor-Engine doesn't have built-in loss classes - compute manually
             self._loss_fn_ce = None  # CrossEntropyLoss computed via tensor ops
             self._loss_fn_mse = None  # MSELoss computed via tensor ops
-            
+
         except Exception as e:
             print(f"Warning: Failed to initialize Rust backend: {e}")
+            self.config["backend"] = "python"
             self._init_python_fallback()
     
     def _init_python_fallback(self):
-        """Initialize pure Python fallback implementation."""
+        """Initialize pure Python fallback implementation (real numpy math)."""
         self._model = PythonTransformerFallback(self.config)
-        self._optimizer = PythonOptimizerFallback()
+        self._optimizer = PythonOptimizerFallback(lr=float(self.config.get("lr", 1e-3)))
         self._loss_fn_ce = PythonCrossEntropyLoss()
         self._loss_fn_mse = PythonMSELoss()
     
@@ -469,10 +724,9 @@ class TensorBackend:
             max_tok = max_tokens or self.config.get("max_tokens", 2048)
             temp = temperature if temperature is not None else self.config.get("temperature", 0.7)
             
-            # Convert messages to tensor input
-            input_tensor = self._messages_to_tensor(messages)
-            
-            output = self._model.forward(input_tensor, max_tok, temp)
+            # Flatten messages into a prompt string, generate real text.
+            prompt = self._messages_to_tensor(messages)
+            output = self._model.generate(prompt, max_tokens=max_tok, temperature=temp)
             
         else:
             output = self._model.inference(
@@ -496,77 +750,85 @@ class TensorBackend:
         targets: Any,
         loss_fn: Optional[str] = None,
     ) -> TrainingResult:
-        """Execute a single training step.
-        
-        Uses Tensor-Engine tensor operations for loss computation:
-        - MSE: mean((predictions - targets)^2)
-        - CrossEntropy: computed via softmax + log + mean
-        
+        """Execute a single REAL training step.
+
+        Backpropagates the actual loss through the model graph and updates the
+        model weights with the optimizer:
+
+        - rust backend: the loss tensor is kept on the autograd graph,
+          ``.backward()`` is called on the loss tensor itself, then Adam steps
+          over the real parameter gradients.
+        - python fallback: the loss function returns a real scalar plus the
+          gradient w.r.t. the logits, which is backpropagated through the MLP
+          with real chain-rule math before the optimizer update.
+
+        ``loss_fn`` is 'ce' (cross-entropy; targets are class ids or one-hot)
+        or 'mse' (mean squared error).  Defaults to 'mse'.
+
+        Raises on failure instead of silently reporting loss 0.0.
+
         Args:
-            logits: Model output tensor (PyTensor from te.Tensor)
-            targets: Target tensor (PyTensor from te.Tensor)
+            logits: Model output (rust: PyTensor; fallback: numpy array)
+            targets: Target tensor (rust: PyTensor one-hot; fallback: numpy)
             loss_fn: Loss function name ('ce' or 'mse')
-            
+
         Returns:
-            TrainingResult with loss and metadata
+            TrainingResult with real loss, gradient norm, and timing
         """
         start_time = time.time()
-        
-        try:
-            # Tensor-Engine uses tensor operations, not separate loss classes
-            if loss_fn == "mse" or loss_fn is None:
-                # MSE = mean((predictions - targets)^2)
-                diff = logits.sub(targets)
-                squared = diff.mul(diff)
-                loss = squared.mean().get_data()
-                loss_value = sum(loss) / len(loss) if isinstance(loss, list) else loss
-            
-            elif loss_fn == "ce":
-                # CrossEntropy via softmax + log + mean
-                softmaxed = logits.softmax(0)
-                log_probs = softmaxed.log()
-                loss = (log_probs.mul(targets)).sum().get_data()
-                loss_value = -sum(loss) / len(loss) if isinstance(loss, list) else -loss
-            
+        fn = (loss_fn or "mse").lower()
+        use_rust = self.config["backend"] == "rust" and RUST_BINDINGS_AVAILABLE and self._model is not None
+
+        if use_rust:
+            # Build a real loss tensor kept on the autograd graph.
+            if fn == "ce":
+                # Cross-entropy on one-hot targets: -sum(targets * log_softmax(logits))
+                axis = 1 if len(logits.shape) > 1 else 0
+                loss_t = logits.log_softmax(axis).mul(targets).sum().neg()
             else:
-                # Default to MSE
                 diff = logits.sub(targets)
-                squared = diff.mul(diff)
-                loss = squared.mean().get_data()
-                loss_value = sum(loss) / len(loss) if isinstance(loss, list) else loss
-            
-            # Backpropagation step using Tensor-Engine's autograd
-            targets.backward()  # Compute gradients
-            
-            # Step optimizer with model parameters
+                loss_t = diff.mul(diff).mean()
+
+            # Real backward through the autograd graph.
+            loss_t.backward()
+
+            loss_data = loss_t.get_data()
+            if isinstance(loss_data, list):
+                loss_value = float(sum(loss_data) / len(loss_data)) if loss_data else 0.0
+            else:
+                loss_value = float(loss_data)
+
+            # Real gradient norm captured BEFORE the optimizer zeroes grads.
+            grad_norm = self._compute_gradient_norm()
+
+            # Real Adam step over the real parameter gradients.
             params = self._model.parameters()
+            n_updated = sum(len(p.get_data()) for p in params) if params else 0
             if params:
                 self._optimizer.step(params)
                 self._optimizer.zero_grad(params)
-            
-        except Exception as e:
-            loss_value = 0.0
-        
+        else:
+            loss_fn_obj = self._loss_fn_ce if fn == "ce" else self._loss_fn_mse
+            loss_value = loss_fn_obj.forward(logits, targets)   # real scalar loss
+            dlogits = loss_fn_obj.grad(logits, targets)         # real gradient w.r.t. logits
+            self._model.backward(dlogits)                       # real chain rule into params
+            grad_norm = self._compute_gradient_norm()
+            self._optimizer.step(self._model.grads, self._model.params)
+            self._optimizer.zero_grad(self._model.grads)
+            n_updated = self._model.num_parameters()
+
         elapsed_ms = (time.time() - start_time) * 1000
-        
+
         return TrainingResult(
             loss=float(loss_value),
-            gradient_norm=self._compute_gradient_norm(),
-            parameters_updated=1,
+            gradient_norm=grad_norm,
+            parameters_updated=n_updated,
             duration_ms=elapsed_ms,
         )
     
-    def _messages_to_tensor(self, messages: List[Dict[str, str]]) -> Any:
-        """Convert message list to tensor input."""
-        # Flatten messages into a single string with role markers
-        prompt = "\n".join([f"{m['role']}: {m['content']}" for m in messages])
-        
-        if RUST_BINDINGS_AVAILABLE:
-            # Simple encoding: convert characters to float values
-            data = [ord(c) / 255.0 for c in prompt[:1024]]  # Truncate to max length
-            return te.Tensor(data)
-        else:
-            return {"text": prompt, "length": len(prompt)}
+    def _messages_to_tensor(self, messages: List[Dict[str, str]]) -> str:
+        """Flatten a message list into a single prompt string."""
+        return "\n".join([f"{m['role']}: {m['content']}" for m in messages])
     
     def _compute_confidence(self, output: str) -> float:
         """Estimate confidence of the output."""
@@ -580,66 +842,257 @@ class TensorBackend:
         return round(length_factor * coherence, 4)
     
     def _compute_gradient_norm(self) -> float:
-        """Compute gradient norm for monitoring."""
-        return 0.0  # Placeholder
+        """Compute the real L2 norm of the current parameter gradients."""
+        use_rust = self.config["backend"] == "rust" and RUST_BINDINGS_AVAILABLE and self._model is not None
+        if use_rust:
+            total = 0.0
+            for p in self._model.parameters():
+                g = p.grad()
+                if g:
+                    total += sum(x * x for x in g)
+            return math.sqrt(total)
+
+        model = getattr(self, "_model", None)
+        if model is not None and hasattr(model, "grads"):
+            total = sum(float((g * g).sum()) for g in model.grads.values())
+            return math.sqrt(total)
+        return 0.0
     
     def save_checkpoint(self, path: str) -> str:
-        """Save model checkpoint to disk."""
-        if self.config["backend"] == "rust" and RUST_BINDINGS_AVAILABLE and self._model:
-            return self._model.save_state_dict(path)
-        
-        # Save metadata for Python fallback
+        """Save the REAL model weights to disk.
+
+        Rust backend delegates to the engine's state serializer; the Python
+        fallback writes the actual numpy weights to a .npz archive (plus a
+        small config metadata file).
+        """
+        if self._model is None:
+            raise RuntimeError("No model initialized to checkpoint.")
+
+        saved = self._model.save_state_dict(path)
+
+        # Also write config metadata for the fallback (weights are in path).
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-        config = {
-            **self.config,
-            "saved_at": time.time(),
-            "backend": self.config["backend"],
-        }
-        with open(path.replace('.safetensors', '.json'), 'w') as f:
-            json.dump(config, f, indent=2)
-        
-        return f"checkpoint saved to {path}"
+        with open(path + '.json', 'w') as f:
+            json.dump({**self.config, "saved_at": time.time()}, f, indent=2)
+
+        return saved
 
 
 class PythonTransformerFallback:
-    """Pure Python fallback for TransformerBlock when Rust bindings unavailable."""
-    
+    """Real pure-Python/numpy MLP fallback (used when Rust bindings are absent).
+
+    A two-layer ReLU network over byte-level character ids (vocab 256).  The
+    forward pass produces real logits, ``backward`` propagates real
+    chain-rule gradients, ``inference`` samples from the real distribution,
+    and load/save touch real weights.
+    """
+
     def __init__(self, config: Dict[str, Any]):
+        if not NUMPY_AVAILABLE:
+            raise RuntimeError("PythonTransformerFallback requires numpy.")
         self.config = config
-    
-    def load_weights(self, path: str) -> str:
-        return f"loaded weights from {path} (Python fallback)"
-    
+        self.vocab = 256
+        self.hidden = int(config.get("hidden_size", 128))
+        self.max_tokens = int(config.get("max_tokens", 2048))
+        self.temperature = float(config.get("temperature", 0.7))
+
+        rng = np.random.default_rng(0)
+        s_in = 1.0 / math.sqrt(self.vocab)
+        s_h = 1.0 / math.sqrt(self.hidden)
+        self.params: Dict[str, np.ndarray] = {
+            "W1": rng.uniform(-s_in, s_in, (self.vocab, self.hidden)),
+            "b1": np.zeros(self.hidden),
+            "W2": rng.uniform(-s_h, s_h, (self.hidden, self.vocab)),
+            "b2": np.zeros(self.vocab),
+        }
+        self.grads: Dict[str, np.ndarray] = {k: np.zeros_like(v) for k, v in self.params.items()}
+        self._cache: Optional[Tuple[np.ndarray, np.ndarray]] = None
+
+    # ── forward / backward (real math) ────────────────────────────────────
+
+    def _logits(self, char_ids: np.ndarray) -> np.ndarray:
+        """Forward a [N] char-id array to [N, vocab] logits."""
+        x = np.eye(self.vocab, dtype=np.float64)[char_ids]
+        h = np.maximum(x @ self.params["W1"] + self.params["b1"], 0.0)
+        logits = h @ self.params["W2"] + self.params["b2"]
+        self._cache = (x, h)
+        return logits
+
+    def backward(self, dlogits: np.ndarray) -> None:
+        """Backpropagate the real gradient w.r.t. logits into ``self.grads``."""
+        if self._cache is None:
+            raise RuntimeError("backward() called without a preceding forward pass.")
+        x, h = self._cache
+        self.grads["W2"] = h.T @ dlogits
+        self.grads["b2"] = dlogits.sum(axis=0)
+        dh = dlogits @ self.params["W2"].T
+        dpre = dh * (h > 0.0)
+        self.grads["W1"] = x.T @ dpre
+        self.grads["b1"] = dpre.sum(axis=0)
+        self._cache = None
+
+    # ── introspection ─────────────────────────────────────────────────────
+
+    def parameters(self) -> List[np.ndarray]:
+        return list(self.params.values())
+
+    def num_parameters(self) -> int:
+        return int(sum(v.size for v in self.params.values()))
+
+    # ── inference (real sampling) ─────────────────────────────────────────
+
     def forward(self, input_data: Any, max_tokens: int, temperature: float) -> str:
-        return "Fallback inference output (Rust bindings not compiled)"
-    
-    def save_state_dict(self, path: str) -> str:
-        return f"state saved to {path} (Python fallback)"
-    
-    def inference(self, messages: List[Dict[str, str]], max_tokens: int = 2048, temperature: float = 0.7) -> str:
+        """Generate text from Tensor-Engine style float-encoded prompt input."""
+        if isinstance(input_data, dict):
+            prompt = input_data.get("text", "")
+        else:
+            prompt = "".join(chr(min(255, max(0, int(round(c * 255))))) for c in list(input_data)[:512])
+        return self.inference(
+            [{"role": "user", "content": prompt}],
+            max_tokens=max_tokens,
+            temperature=temperature,
+        )
+
+    def inference(self, messages: List[Dict[str, str]], max_tokens: int = 2048,
+                  temperature: float = 0.7) -> str:
         prompt = "\n".join([f"{m['role']}: {m['content']}" for m in messages])
-        return f"[Python Fallback] Processed prompt of length {len(prompt)}"
+        return self._generate(prompt, max_tokens=max_tokens, temperature=temperature)
+
+    def _generate(self, prompt: str, max_tokens: int = 2048, temperature: float = 0.7,
+                  window: int = 64) -> str:
+        ids = [min(255, ord(c)) for c in prompt[-window:]]
+        out: List[int] = []
+        for _ in range(max(1, int(max_tokens))):
+            logits = self._logits(np.asarray(ids[-window:], dtype=np.int64))[-1]
+            if temperature <= 0.0:
+                nxt = int(logits.argmax())
+            else:
+                z = logits / max(temperature, 1e-6)
+                e = np.exp(z - z.max())
+                p = e / e.sum()
+                nxt = int(np.random.choice(self.vocab, p=p))
+            ids.append(nxt)
+            out.append(nxt)
+        return bytes(out).decode("utf-8", errors="replace")
+
+    # ── persistence (real weights) ────────────────────────────────────────
+
+    def load_weights(self, path: str) -> str:
+        """Load real weights from a .safetensors (or legacy .npz) archive."""
+        path = str(path)
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"Weights file not found: {path}")
+        loaded = 0
+        if path.endswith(".npz"):
+            data = np.load(path, allow_pickle=False)
+            for k in self.params:
+                if k in data:
+                    self.params[k] = np.asarray(data[k], dtype=np.float64).reshape(self.params[k].shape)
+                    loaded += 1
+        else:
+            if SAFETENSORS_AVAILABLE:
+                data = _st_load_file(path)
+            else:
+                data = {k: np.frombuffer(bytes(v), dtype=np.float32) for k, v in SafeTensorsLoader.load_tensors(path).items()}
+            for k in self.params:
+                if k in data:
+                    self.params[k] = np.asarray(data[k], dtype=np.float64).reshape(self.params[k].shape)
+                    loaded += 1
+        return f"loaded {loaded} tensors from {path} (Python fallback)"
+
+    def save_state_dict(self, path: str) -> str:
+        """Save real weights to a .safetensors archive (fallback path)."""
+        path = str(path)
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        tensors = {k: v.astype(np.float32) for k, v in self.params.items()}
+        if SAFETENSORS_AVAILABLE:
+            _st_save_file(tensors, path)
+        else:
+            # Dependency-free fallback writer.
+            SafeTensorsLoader.save_tensor_to_file(path, tensors)
+        return f"state saved to {path} (Python fallback)"
 
 
 class PythonOptimizerFallback:
-    """Pure Python fallback for optimizer."""
-    
-    def step(self, loss: float):
-        pass
-    
-    def zero_grad(self):
-        pass
+    """Real Adam optimizer for the numpy fallback model."""
+
+    def __init__(self, lr: float = 1e-3, beta1: float = 0.9, beta2: float = 0.999,
+                 eps: float = 1e-8):
+        self.lr = lr
+        self.beta1 = beta1
+        self.beta2 = beta2
+        self.eps = eps
+        self._t = 0
+        self._m: Dict[str, np.ndarray] = {}
+        self._v: Dict[str, np.ndarray] = {}
+
+    def step(self, grads: Dict[str, np.ndarray], params: Dict[str, np.ndarray]) -> None:
+        """Apply a real Adam update to params using the real gradients."""
+        if not grads:
+            return
+        self._t += 1
+        t = self._t
+        for k, g in grads.items():
+            if k not in self._m:
+                self._m[k] = np.zeros_like(g)
+                self._v[k] = np.zeros_like(g)
+            self._m[k] = self.beta1 * self._m[k] + (1 - self.beta1) * g
+            self._v[k] = self.beta2 * self._v[k] + (1 - self.beta2) * g * g
+            m_hat = self._m[k] / (1.0 - self.beta1 ** t)
+            v_hat = self._v[k] / (1.0 - self.beta2 ** t)
+            params[k] -= self.lr * m_hat / (np.sqrt(v_hat) + self.eps)
+
+    def zero_grad(self, grads: Optional[Dict[str, np.ndarray]] = None) -> None:
+        if grads is not None:
+            for k in grads:
+                grads[k].fill(0.0)
 
 
 class PythonCrossEntropyLoss:
-    """Pure Python fallback for CrossEntropyLoss."""
-    
-    def forward(self, logits: Any, targets: Any) -> float:
-        return 1.0  # Placeholder loss value
+    """Real cross-entropy loss over numpy logits."""
+
+    def forward(self, predictions: Any, targets: Any) -> float:
+        if not NUMPY_AVAILABLE:
+            raise RuntimeError("PythonCrossEntropyLoss requires numpy.")
+        logits = np.asarray(predictions, dtype=np.float64)
+        tgt = self._target_ids(logits, targets)
+        m = logits.max(axis=-1, keepdims=True)
+        e = np.exp(logits - m)
+        p = e / e.sum(axis=-1, keepdims=True)
+        nll = -np.log(np.clip(p[np.arange(logits.shape[0]), tgt], 1e-12, 1.0))
+        self._p = p
+        self._tgt = tgt
+        return float(nll.mean())
+
+    @staticmethod
+    def _target_ids(logits: np.ndarray, targets: Any) -> np.ndarray:
+        tgt = np.asarray(targets)
+        if tgt.ndim == logits.ndim and tgt.shape[-1] == logits.shape[-1]:
+            tgt = tgt.argmax(axis=-1)
+        return tgt.reshape(-1).astype(np.int64)
+
+    def grad(self, predictions: Any, targets: Any) -> np.ndarray:
+        """Real dLoss/dlogits = (softmax(logits) - onehot(target)) / N."""
+        if getattr(self, "_p", None) is None:
+            raise RuntimeError("grad() called before forward().")
+        g = self._p.copy()
+        g[np.arange(g.shape[0]), self._tgt] -= 1.0
+        return g / g.shape[0]
 
 
 class PythonMSELoss:
-    """Pure Python fallback for MSELoss."""
-    
+    """Real mean-squared-error loss over numpy arrays."""
+
     def forward(self, predictions: Any, targets: Any) -> float:
-        return 1.0  # Placeholder loss value
+        if not NUMPY_AVAILABLE:
+            raise RuntimeError("PythonMSELoss requires numpy.")
+        pred = np.asarray(predictions, dtype=np.float64)
+        tgt = np.asarray(targets, dtype=np.float64)
+        self._diff = pred - tgt
+        return float((self._diff ** 2).mean())
+
+    def grad(self, predictions: Any, targets: Any) -> np.ndarray:
+        """Real dLoss/dpredictions = 2 * diff / num_elements."""
+        if getattr(self, "_diff", None) is None:
+            raise RuntimeError("grad() called before forward().")
+        return 2.0 * self._diff / self._diff.size
