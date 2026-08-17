@@ -761,6 +761,15 @@ class TensorBackend:
             max_tok = max_tokens or self.config.get("max_tokens", 2048)
             temp = temperature if temperature is not None else self.config.get("temperature", 0.7)
             
+            # Modulate temperature via wavefunction phase coherence.
+            # High coherence (constructive interference) → lower temp (exploit)
+            # Low coherence (destructive interference) → higher temp (explore)
+            if self._psi is not None and self._wavefunction_engine is not None:
+                coherence = self._wavefunction_engine.get_phase_coherence(self._psi)
+                # Map coherence [0,1] to a temperature multiplier [0.5, 2.0]
+                wf_temp_mult = 0.5 + 1.5 * (1.0 - coherence)
+                temp = max(0.1, min(2.0, temp * wf_temp_mult))
+            
             # Flatten messages into a prompt string, generate real text.
             prompt = self._messages_to_tensor(messages)
             output = self._model.generate(prompt, max_tokens=max_tok, temperature=temp)

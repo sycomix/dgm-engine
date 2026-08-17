@@ -177,6 +177,22 @@ class DarwinGödelAgent:
         else:
             temp = base_temp
         
+        # If wavefunction state is available, further modulate exploration:
+        # high coherence (focused) → conservative modifications (lower temp)
+        # low coherence (exploratory) → aggressive modifications (higher temp)
+        if self._psi_state is not None:
+            coherence = self._psi_state.get("norm", 1.0)
+            # coherence here is actually the norm (always ~1.0), but the phase
+            # coherence from the wavefunction engine provides the real signal.
+            # Use the energy drift as a proxy for stability.
+            drift = self._psi_state.get("energy_drift", 0.0)
+            if drift > 1.0:
+                # High energy drift = unstable wavefunction → be conservative
+                temp *= 0.7
+            elif drift < 0.001:
+                # Low drift = stable wavefunction → can afford more exploration
+                temp *= 1.2
+        
         # Run inference to generate diff
         messages = [
             {

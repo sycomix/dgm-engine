@@ -124,6 +124,10 @@ def run_evolution_loop(
                 agent._source_code = parent.source_code
                 agent._current_version = parent.version + 1
             
+            # Feed current wavefunction state to the agent so it can modulate
+            # its self-modification exploration strategy based on WF stability.
+            agent._psi_state = tensor_backend.get_wavefunction_state()
+            
             # Self-modify
             new_code = agent.self_modify(
                 prompt_template=config.get("prompt_template", "evolution_prompt_v1"),
@@ -150,29 +154,8 @@ def run_evolution_loop(
             fitness = summary.pass_rate
             novelty = archive_manager.compute_novelty(agent.source_code)
             
-            # ── Autonomous Behavioral Loop feedback ───────────────────────
-            # Feed the evaluation result into the neurochemical modulators
-            # so dopamine, serotonin, ATP, and boredom dynamically shape the
-            # next generation's temperature and learning rate.
-            neuro_state = {}
-            if abl is not None:
-                neuro_state = abl.on_reward(fitness, expected=0.0)
-                abl.on_novelty(novelty)
-                # Approximate token cost from inference latency (rough proxy)
-                abl.on_inference(int(summary.avg_latency_ms))
-            
-            print(f"  Pass rate: {summary.pass_rate:.4f}")
-            print(f"  Novelty: {novelty:.4f}")
-            print(f"  Avg latency: {summary.avg_latency_ms:.2f}ms")
-            if neuro_state:
-                print(f"  [ABL] dopamine={neuro_state['dopamine']:.3f} "
-                      f"serotonin={neuro_state['stability']:.3f} "
-                      f"atp={neuro_state['atp_fraction']:.3f} "
-                      f"temp_mult={neuro_state['temperature_mult']:.3f} "
-                      f"lr_mult={neuro_state['lr_multiplier']:.3f}")
-            
-            # ── Wavefunction evolution on T⁹ ────────────────────────────
-            # Evolve the wavefunction Ψ via Störmer–Verlet integration.
+            # ── Wavefunction evolution on T9 ────────────────────────────
+            # Evolve the wavefunction via Stormer-Verlet integration.
             # Energy conservation drift is tracked as a secondary validation
             # metric per the task spec (Hamiltonian energy conservation).
             wf_result = tensor_backend.evolve_wavefunction(steps=50)
@@ -189,6 +172,33 @@ def run_evolution_loop(
                 print(f"  [WF] norm={wf_result.get('norm', 0):.4f} "
                       f"coherence={wf_result.get('coherence', 0):.4f} "
                       f"drift={ec.get('relative_drift', 0):.6f}")
+            
+            # ── Autonomous Behavioral Loop feedback ───────────────────────
+            # Feed the evaluation result into the neurochemical modulators
+            # so dopamine, serotonin, ATP, and boredom dynamically shape the
+            # next generation's temperature and learning rate.
+            neuro_state = {}
+            if abl is not None:
+                neuro_state = abl.on_reward(fitness, expected=0.0)
+                # Feed wavefunction coherence as a novelty signal into the
+                # boredom module.  High coherence = system is focused, low
+                # novelty, boredom rises, more exploration.  Low coherence
+                # = system is already exploring, novelty is high, boredom
+                # falls, more exploitation.
+                wf_novelty = 1.0 - energy_info.get("coherence", 0.0) if energy_info else novelty
+                abl.on_novelty(wf_novelty)
+                # Approximate token cost from inference latency (rough proxy)
+                abl.on_inference(int(summary.avg_latency_ms))
+            
+            print(f"  Pass rate: {summary.pass_rate:.4f}")
+            print(f"  Novelty: {novelty:.4f}")
+            print(f"  Avg latency: {summary.avg_latency_ms:.2f}ms")
+            if neuro_state:
+                print(f"  [ABL] dopamine={neuro_state['dopamine']:.3f} "
+                      f"serotonin={neuro_state['stability']:.3f} "
+                      f"atp={neuro_state['atp_fraction']:.3f} "
+                      f"temp_mult={neuro_state['temperature_mult']:.3f} "
+                      f"lr_mult={neuro_state['lr_multiplier']:.3f}")
             
             # Get wavefunction amplitudes for the archive record
             psi_state = tensor_backend.get_wavefunction_state()
