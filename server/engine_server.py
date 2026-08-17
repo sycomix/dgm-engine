@@ -1,192 +1,213 @@
 """
-Server wrapper to launch Tensor-Engine HTTP endpoint.
+Tensor-Engine HTTP Server Wrapper
 
-Provides a Python interface to start/stop the Tensor-Engine
-HTTP server for parallel agent evaluation.
+Manages the lifecycle of a Tensor-Engine ``engine`` binary subprocess that
+exposes an OpenAI-compatible ``/v1/chat/completions`` endpoint for parallel
+inference.
+
+Usage::
+
+    from server.engine_server import EngineServer
+
+    server = EngineServer()
+    server.start(port=8000, model_registry_path="models/")
+    server.wait_ready()          # blocks until /health returns 200
+    result = server.infer("hello world", model="mymodel")
+    server.stop()
 """
 
-import asyncio
 import json
-import requests
+import os
+import signal
+import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from dataclasses import dataclass
+from urllib.request import Request, urlopen
+from urllib.error import URLError
 
 
-@dataclass
-class ServerStatus:
-    """Status of the Tensor-Engine HTTP server."""
-    running: bool
-    url: str
-    uptime_seconds: float = 0.0
-    active_connections: int = 0
-    
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "running": self.running,
-            "url": self.url,
-            "uptime_seconds": self.uptime_seconds,
-            "active_connections": self.active_connections,
-        }
+class EngineServer:
+    """Lifecycle manager for the Tensor-Engine HTTP inference binary."""
 
+    def __init__(self):
+        self._proc: Optional[subprocess.Popen] = None
+        self._host: str = "127.0.0.1"
+        self._port: int = 8000
 
-class TensorEngineServer:
-    """Manages the Tensor-Engine HTTP server lifecycle."""
-    
-    def __init__(self, host: str = "127.0.0.1", port: int = 8000):
-        self.host = host
-        self.port = port
-        self.url = f"http://{host}:{port}"
-        self._start_time = None
-        self._process = None
-    
-    def start(self, config_path: Optional[str] = None) -> bool:
-        """Start the Tensor-Engine HTTP server.
-        
+    # ── lifecycle ──────────────────────────────────────────────────────────
+
+    def start(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 8000,
+        model_registry_path: Optional[str] = None,
+        max_concurrent: int = 4,
+        timeout_seconds: int = 60,
+        log_file: Optional[str] = None,
+    ) -> None:
+        """Launch the ``engine`` binary as a background subprocess.
+
         Args:
-            config_path: Path to server configuration file
-            
-        Returns:
-            True if server started successfully
+            host: Listening address.
+            port: Listening port.
+            model_registry_path: Directory containing HuggingFace-style
+                model directories (config.json + tokenizer.json + weights).
+            max_concurrent: Max concurrent inference requests.
+            timeout_seconds: Request timeout.
+            log_file: Optional file for engine stdout/stderr (default: discard).
         """
-        try:
-            # Try to start via cargo build/run
-            import subprocess
-            import threading
-            
-            cmd = [
-                "cargo", "build", "--release",
-                "--features", "server",
-                "--manifest-path", str(Path(__file__).parent.parent / "rust" / "Cargo.toml"),
-            ]
-            
-            self._process = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            
-            # Wait for server to be ready
-            if self._wait_for_ready(timeout=30):
-                self._start_time = time.time()
-                return True
-            
-            return False
-        
-        except Exception as e:
-            print(f"Failed to start Tensor-Engine server: {e}")
-            return False
-    
-    def stop(self) -> bool:
-        """Stop the Tensor-Engine HTTP server."""
-        try:
-            if self._process:
-                self._process.terminate()
-                self._process.wait(timeout=5)
-                self._process = None
-            
-            self._start_time = None
-            return True
-        
-        except Exception as e:
-            print(f"Failed to stop Tensor-Engine server: {e}")
-            return False
-    
-    def _wait_for_ready(self, timeout: int = 30) -> bool:
-        """Wait for the server to become ready."""
-        start = time.time()
-        while time.time() - start < timeout:
-            try:
-                response = requests.get(f"{self.url}/health", timeout=1)
-                if response.status_code == 200:
-                    return True
-            except requests.exceptions.ConnectionError:
-                pass
-            
-            time.sleep(0.5)
-        
-        return False
-    
-    def status(self) -> ServerStatus:
-        """Get the current server status."""
-        running = self._start_time is not None
-        
-        uptime = 0.0
-        if running and self._start_time:
-            uptime = time.time() - self._start_time
-        
-        return ServerStatus(
-            running=running,
-            url=self.url,
-            uptime_seconds=uptime,
+        if self._proc and self._proc.poll() is None:
+            raise RuntimeError(f"Server already running (pid={self._proc.pid})")
+
+        engine_bin = self._find_engine_binary()
+        cmd = [
+            str(engine_bin),
+            "--host", host,
+            "--port", str(port),
+        ]
+        if model_registry_path:
+            cmd.extend(["--model-registry", str(model_registry_path)])
+        cmd.extend(["--max-concurrent", str(max_concurrent)])
+        cmd.extend(["--timeout", str(timeout_seconds)])
+
+        self._host = host
+        self._port = port
+
+        log_fh = open(log_file, "w") if log_file else subprocess.DEVNULL
+        self._proc = subprocess.Popen(
+            cmd,
+            stdout=log_fh,
+            stderr=log_fh,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-    
-    def chat_completions(self, messages: List[Dict[str, str]], **kwargs) -> Dict[str, Any]:
-        """Send a chat completion request to the server.
-        
-        Args:
-            messages: List of message dicts with 'role' and 'content'
-            **kwargs: Additional parameters (max_tokens, temperature, etc.)
-            
-        Returns:
-            Response dict from the server
+        print(f"[engine_server] launched engine (pid={self._proc.pid}) at {host}:{port}")
+
+    def wait_ready(self, timeout: float = 30.0, poll_interval: float = 0.3) -> bool:
+        """Block until the server's ``/health`` endpoint returns 200.
+
+        Returns True if ready, False on timeout.
         """
-        payload = {
-            "model": "dgm-agent",
-            "messages": messages,
-            **kwargs,
-        }
-        
+        deadline = time.monotonic() + timeout
+        url = f"http://{self._host}:{self._port}/health"
+        while time.monotonic() < deadline:
+            if self._proc and self._proc.poll() is not None:
+                print("[engine_server] engine process exited early")
+                return False
+            try:
+                req = Request(url, method="GET")
+                with urlopen(req, timeout=2) as resp:
+                    if resp.status == 200:
+                        print(f"[engine_server] ready at {self._host}:{self._port}")
+                        return True
+            except (URLError, OSError):
+                pass
+            time.sleep(poll_interval)
+        print("[engine_server] timeout waiting for health")
+        return False
+
+    def stop(self, timeout: float = 5.0) -> None:
+        """Terminate the engine subprocess gracefully, then force-kill if needed."""
+        if not self._proc:
+            return
+        if self._proc.poll() is not None:
+            self._proc = None
+            return
+        self._proc.terminate()
         try:
-            response = requests.post(
-                f"{self.url}/v1/chat/completions",
-                json=payload,
-                timeout=60,
-            )
-            response.raise_for_status()
-            return response.json()
-        
-        except Exception as e:
-            return {
-                "error": str(e),
-                "status_code": 500,
-            }
+            self._proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self._proc.kill()
+            self._proc.wait(timeout=3)
+        print(f"[engine_server] stopped (pid={self._proc.pid})")
+        self._proc = None
 
+    @property
+    def is_running(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
 
-def launch_server(host: str = "127.0.0.1", port: int = 8000) -> TensorEngineServer:
-    """Convenience function to launch a Tensor-Engine server."""
-    server = TensorEngineServer(host=host, port=port)
-    
-    if server.start():
-        print(f"Tensor-Engine server started at {server.url}")
-    else:
-        print(f"Failed to start Tensor-Engine server at {server.url}")
-    
-    return server
+    @property
+    def base_url(self) -> str:
+        return f"http://{self._host}:{self._port}"
 
+    # ── inference ──────────────────────────────────────────────────────────
 
-if __name__ == "__main__":
-    import argparse
-    
-    parser = argparse.ArgumentParser(description="Launch Tensor-Engine HTTP server")
-    parser.add_argument("--host", default="127.0.0.1", help="Host to bind to")
-    parser.add_argument("--port", type=int, default=8000, help="Port to listen on")
-    
-    args = parser.parse_args()
-    
-    server = launch_server(host=args.host, port=args.port)
-    
-    print(f"Server running at {server.url}")
-    print("Press Ctrl+C to stop")
-    
-    try:
-        while True:
-            status = server.status()
-            print(f"[{status.uptime_seconds:.0f}s] Status: {'running' if status.running else 'stopped'}")
-            time.sleep(5)
-    
-    except KeyboardInterrupt:
-        print("\nStopping server...")
-        server.stop()
-        print("Server stopped.")
+    def infer(
+        self,
+        prompt: str,
+        model: str = "default",
+        max_tokens: int = 512,
+        temperature: float = 0.7,
+        top_p: float = 1.0,
+    ) -> str:
+        """Send a ``/v1/chat/completions`` request and return the generated text.
+
+        Raises ``ConnectionError`` if the server is unreachable.
+        """
+        url = f"{self.base_url}/v1/chat/completions"
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "top_p": top_p,
+        }
+        data = json.dumps(payload).encode("utf-8")
+        req = Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urlopen(req, timeout=120) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+                choices = body.get("choices", [])
+                if choices:
+                    msg = choices[0].get("message", {})
+                    return msg.get("content", "") if isinstance(msg, dict) else str(msg)
+                return ""
+        except (URLError, OSError) as e:
+            raise ConnectionError(f"engine server request failed: {e}") from e
+
+    def chat(
+        self,
+        messages: List[Dict[str, str]],
+        model: str = "default",
+        max_tokens: int = 512,
+        temperature: float = 0.7,
+    ) -> str:
+        """Send a multi-message chat completion request."""
+        url = f"{self.base_url}/v1/chat/completions"
+        payload = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+        }
+        data = json.dumps(payload).encode("utf-8")
+        req = Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urlopen(req, timeout=120) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+                choices = body.get("choices", [])
+                if choices:
+                    msg = choices[0].get("message", {})
+                    return msg.get("content", "") if isinstance(msg, dict) else str(msg)
+                return ""
+        except (URLError, OSError) as e:
+            raise ConnectionError(f"engine server request failed: {e}") from e
+
+    # ── internals ──────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _find_engine_binary() -> Path:
+        """Locate the compiled engine binary."""
+        # Check common cargo build output locations.
+        candidates = [
+            Path(__file__).resolve().parent.parent / "rust" / "target" / "release" / "engine",
+            Path(__file__).resolve().parent.parent / "rust" / "target" / "release" / "engine.exe",
+            Path(__file__).resolve().parent.parent / "target" / "release" / "engine",
+        ]
+        for p in candidates:
+            if p.exists():
+                return p
+        raise FileNotFoundError(
+            "engine binary not found. Build with: cd rust && cargo build --release --bin engine"
+        )

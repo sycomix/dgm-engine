@@ -720,7 +720,16 @@ class TensorBackend:
         """
         start_time = time.time()
         
-        if self.config["backend"] == "rust" and RUST_BINDINGS_AVAILABLE:
+        server_url = self.config.get("server_url")
+        if server_url:
+            # Route through the Tensor-Engine HTTP server.
+            output = self._infer_via_server(
+                messages,
+                max_tokens=max_tokens or self.config.get("max_tokens", 2048),
+                temperature=temperature if temperature is not None else self.config.get("temperature", 0.7),
+                server_url=server_url,
+            )
+        elif self.config["backend"] == "rust" and RUST_BINDINGS_AVAILABLE:
             max_tok = max_tokens or self.config.get("max_tokens", 2048)
             temp = temperature if temperature is not None else self.config.get("temperature", 0.7)
             
@@ -829,6 +838,34 @@ class TensorBackend:
     def _messages_to_tensor(self, messages: List[Dict[str, str]]) -> str:
         """Flatten a message list into a single prompt string."""
         return "\n".join([f"{m['role']}: {m['content']}" for m in messages])
+
+    def _infer_via_server(
+        self,
+        messages: List[Dict[str, str]],
+        max_tokens: int,
+        temperature: float,
+        server_url: str,
+    ) -> str:
+        """POST a chat-completion request to the Tensor-Engine HTTP server."""
+        import json as _json
+        from urllib.request import Request, urlopen
+
+        url = f"{server_url.rstrip('/')}/v1/chat/completions"
+        payload = {
+            "model": self.config.get("server_model", "default"),
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+        }
+        data = _json.dumps(payload).encode("utf-8")
+        req = Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+        with urlopen(req, timeout=120) as resp:
+            body = _json.loads(resp.read().decode("utf-8"))
+            choices = body.get("choices", [])
+            if choices:
+                msg = choices[0].get("message", {})
+                return msg.get("content", "") if isinstance(msg, dict) else str(msg)
+            return ""
     
     def _compute_confidence(self, output: str) -> float:
         """Estimate confidence of the output."""
