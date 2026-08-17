@@ -23,6 +23,7 @@ from agent import SelfReferentialAgent
 from archive import ArchiveManager
 from evaluator import Evaluator
 from neurotransmitters import AutonomousBehavioralLoop
+from wavefunction import WavefunctionEngine
 
 
 def run_evolution_loop(
@@ -56,6 +57,9 @@ def run_evolution_loop(
     
     print("[3/5] Initializing evaluator...")
     evaluator = Evaluator(tensor_backend, config.get("evaluator", {}))
+    
+    # Initialize the wavefunction engine for UFIE evolution on T⁹
+    wf_engine = WavefunctionEngine(dimension=9, dt=0.01)
     
     print("[4/5] Initializing self-referential agent...")
     abl_config = config.get("abl")
@@ -167,6 +171,29 @@ def run_evolution_loop(
                       f"temp_mult={neuro_state['temperature_mult']:.3f} "
                       f"lr_mult={neuro_state['lr_multiplier']:.3f}")
             
+            # ── Wavefunction evolution on T⁹ ────────────────────────────
+            # Evolve the wavefunction Ψ via Störmer–Verlet integration.
+            # Energy conservation drift is tracked as a secondary validation
+            # metric per the task spec (Hamiltonian energy conservation).
+            wf_result = tensor_backend.evolve_wavefunction(steps=50)
+            energy_info = {}
+            if wf_result and "error" not in wf_result:
+                ec = wf_result.get("energy_conservation", {})
+                energy_info = {
+                    "norm": wf_result.get("norm", 0.0),
+                    "phase": wf_result.get("phase", 0.0),
+                    "coherence": wf_result.get("coherence", 0.0),
+                    "energy_drift": ec.get("relative_drift", 0.0),
+                    "within_tolerance": ec.get("within_tolerance", True),
+                }
+                print(f"  [WF] norm={wf_result.get('norm', 0):.4f} "
+                      f"coherence={wf_result.get('coherence', 0):.4f} "
+                      f"drift={ec.get('relative_drift', 0):.6f}")
+            
+            # Get wavefunction amplitudes for the archive record
+            psi_state = tensor_backend.get_wavefunction_state()
+            psi_amplitudes = psi_state.get("amplitudes", []) if psi_state else []
+            
             # Add to archive
             import uuid
             agent_id = str(uuid.uuid4())[:8]
@@ -177,6 +204,7 @@ def run_evolution_loop(
                 score=fitness,
                 novelty=novelty,
                 parent_ids=[p.id for p in parents if p],
+                metadata={"psi_amplitudes": psi_amplitudes, "energy": energy_info} if psi_amplitudes else None,
             )
 
             # Persist the agent's model state to SafeTensors (task.txt directive:
@@ -210,6 +238,9 @@ def run_evolution_loop(
                     "temperature_mult": neuro_state["temperature_mult"],
                     "lr_multiplier": neuro_state["lr_multiplier"],
                 }
+            # Attach wavefunction energy conservation when available
+            if energy_info:
+                gen_result["wavefunction"] = energy_info
             evolution_log.append(gen_result)
         
         generation_elapsed = time.time() - generation_start

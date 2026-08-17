@@ -36,6 +36,18 @@ except ImportError:
     RUST_BINDINGS_AVAILABLE = False
     print("Warning: Rust bindings not available. Using fallback Python implementation.")
 
+try:
+    from wavefunction import WavefunctionEngine, WavefunctionState
+    WAVEFUNCTION_AVAILABLE = True
+except ImportError:
+    WAVEFUNCTION_AVAILABLE = False
+
+try:
+    from npt_attention import NPTAttentionForward
+    NPT_AVAILABLE = True
+except ImportError:
+    NPT_AVAILABLE = False
+
 
 @dataclass
 class TensorResult:
@@ -579,6 +591,13 @@ class TensorBackend:
         self._loss_fn = None
         self._server_url = None
         
+        # Wavefunction-driven state (UFIE on T9)
+        self._wavefunction_engine: Optional[Any] = WavefunctionEngine(dimension=9, dt=0.01) if WAVEFUNCTION_AVAILABLE else None
+        self._psi: Optional[WavefunctionState] = None  # current wavefunction state
+        
+        # Neuroplastic Transformer (NPT) attention
+        self._npt: Optional[Any] = NPTAttentionForward(dimension=9, num_heads=4) if NPT_AVAILABLE else None
+        
         # SafeTensors loaded tensors (populated by load_model)
         self._loaded_tensors: Dict[str, Any] = {}
         
@@ -608,6 +627,15 @@ class TensorBackend:
             if model_path and os.path.exists(model_path):
                 info = self._model.load_checkpoint(model_path)
                 print(f"Loaded trained checkpoint ({info['tensors']} tensors, arch={info['arch']})")
+            
+            # Initialize wavefunction state on T9 from model norm as seed
+            if self._wavefunction_engine is not None:
+                param_norm = math.sqrt(sum(
+                    sum(v * v for v in p.get_data()) for p in self._model.parameters()
+                )) if self._model.parameters() else 1.0
+                seed = [param_norm / math.sqrt(9)] * 9
+                self._psi = self._wavefunction_engine.initialize(seed=seed)
+                print(f"Wavefunction initialized on T9 (norm={self._psi.norm:.4f})")
 
             # Adam takes individual parameters, not a tuple for betas
             self._optimizer = te.Adam(
@@ -895,22 +923,104 @@ class TensorBackend:
             return math.sqrt(total)
         return 0.0
     
+    # -- Wavefunction evolution (UFIE on T9) ----------------------------------------
+    
+    def evolve_wavefunction(self, steps: int = 100) -> Dict[str, Any]:
+        """Evolve the wavefunction on T9 via Stormer-Verlet integration.
+        
+        Returns evolution results including energy conservation metrics.
+        If no wavefunction engine is available, returns an empty dict.
+        """
+        if self._wavefunction_engine is None or self._psi is None:
+            return {"error": "wavefunction not available"}
+        
+        result = self._wavefunction_engine.evolve(self._psi, steps=steps)
+        self._psi = result["final_state"]
+        
+        return {
+            "norm": self._psi.norm,
+            "phase": self._psi.phase,
+            "coherence": self._wavefunction_engine.get_phase_coherence(self._psi),
+            "interference": self._wavefunction_engine.get_interference_pattern(self._psi),
+            "energy_conservation": result["energy_conservation"],
+        }
+    
+    def get_wavefunction_state(self) -> Optional[Dict[str, Any]]:
+        """Serialize the current wavefunction state for checkpointing."""
+        if self._psi is None:
+            return None
+        return {
+            "amplitudes": self._psi.amplitudes,
+            "phase": self._psi.phase,
+            "dimension": self._psi.dimension,
+            "norm": self._psi.norm,
+        }
+    
+    def load_wavefunction_state(self, state: Dict[str, Any]) -> bool:
+        """Restore wavefunction state from a checkpoint dict."""
+        if self._wavefunction_engine is None or not state:
+            return False
+        try:
+            self._psi = WavefunctionState(
+                amplitudes=state["amplitudes"],
+                phase=state.get("phase", 0.0),
+                dimension=state.get("dimension", 9),
+            )
+            return True
+        except Exception:
+            return False
+    
+    # -- NPT attention on wavefunction amplitudes -------------------------------------
+    
+    def npt_attention(
+        self,
+        query_amplitudes: List[List[float]],
+        key_amplitudes: List[List[float]],
+        value_vectors: List[List[float]],
+        temperature: float = 1.0,
+    ) -> Dict[str, Any]:
+        """Run Neuroplastic Transformer attention on wavefunction phasors.
+        
+        Attention weights emerge from constructive/destructive interference
+        between query-key phase differences rather than dot products.
+        
+        Returns dict with attended_values, attention_weights, phase_coherence.
+        """
+        if self._npt is None:
+            return {"error": "NPT attention not available"}
+        
+        return self._npt.forward(
+            query_amplitudes=query_amplitudes,
+            key_amplitudes=key_amplitudes,
+            value_vectors=value_vectors,
+            temperature=temperature,
+            plasticity_enabled=True,
+        )
+    
     def save_checkpoint(self, path: str) -> str:
-        """Save the REAL model weights to disk.
+        """Save the REAL model weights and wavefunction state to disk.
 
         Rust backend delegates to the engine's state serializer; the Python
         fallback writes the actual numpy weights to a .npz archive (plus a
-        small config metadata file).
+        small config metadata file).  The wavefunction state Psi is saved as
+        a JSON sidecar alongside the SafeTensors weights.
         """
         if self._model is None:
             raise RuntimeError("No model initialized to checkpoint.")
 
         saved = self._model.save_state_dict(path)
 
-        # Also write config metadata for the fallback (weights are in path).
+        # Write config + wavefunction metadata
         Path(path).parent.mkdir(parents=True, exist_ok=True)
+        meta = {**self.config, "saved_at": time.time()}
+        
+        # Persist wavefunction state for continuity across checkpoints
+        wf_state = self.get_wavefunction_state()
+        if wf_state is not None:
+            meta["wavefunction_state"] = wf_state
+        
         with open(path + '.json', 'w') as f:
-            json.dump({**self.config, "saved_at": time.time()}, f, indent=2)
+            json.dump(meta, f, indent=2)
 
         return saved
 

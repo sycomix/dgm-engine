@@ -96,6 +96,7 @@ class SelfReferentialAgent:
         self._current_version: int = 0
         self._safety_checker = SafetyChecker()
         self._abl = None  # AutonomousBehavioralLoop, set by main.py
+        self._psi_state: Optional[Dict[str, Any]] = None  # wavefunction Ψ checkpoint
         
         # Initialize with a base agent template
         self._initialize_base_agent()
