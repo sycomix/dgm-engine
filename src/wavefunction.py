@@ -89,13 +89,15 @@ class UfieSolver:
     
     # Constants for physical realism
     SPEED_OF_LIGHT: float = 1.0     # c — wave propagation speed
-    DAMPING: float = 0.05            # α — friction coefficient
-    SELF_INTERACTION: float = 0.01   # β — nonlinear self-coupling
+    DAMPING: float = 0.01            # α — friction coefficient (reduced for stability)
+    SELF_INTERACTION: float = 0.001  # β — nonlinear self-coupling (reduced for stability)
     
     def __init__(self, dimension: int = 9):
         self.dimension = dimension
         self.c = self.SPEED_OF_LIGHT
         self.alpha = self.DAMPING
+        # Correct grid spacing for the torus: angular distance between adjacent points
+        self._grid_spacing = 2.0 * math.pi / dimension
         
     def _imag_part(self, value: float) -> float:
         """Return imaginary part of a (real + imag) sum."""
@@ -104,120 +106,116 @@ class UfieSolver:
         return value * 0.5
     
     def laplacian(self, psi_real: List[float], psi_imag: List[float]) -> Tuple[List[float], List[float]]:
-        """Compute the Laplace-Beltrami operator ∇² on the toroidal manifold.
+        """Compute the Laplace-Beltrami operator on the toroidal manifold.
         
         Uses central differences for second derivatives in each angular coordinate.
-        Returns (∇²ψ_real, ∇²_imag) as separate real and imaginary parts.
+        Returns (laplacian_real, laplacian_imag) as separate real and imaginary parts.
         """
         dim = len(psi_real)
         lap_real = [0.0] * dim
         lap_imag = [0.0] * dim
+        h = self._grid_spacing  # Correct grid spacing: 2*pi/dim
         
         for i in range(dim):
-            # Central difference: f''(x) ≈ (f(x+ε) - 2f(x) + f(x-ε)) / ε²
-            epsilon = 0.01
+            # Central difference: f''(x) = (f(x+h) - 2f(x) + f(x-h)) / h^2
             forward_real = psi_real[(i + 1) % dim]
-            backward_real = psi_real[(i - 1 if i > 0 else dim - 1)]
+            backward_real = psi_real[(i - 1) % dim]
             forward_imag = psi_imag[(i + 1) % dim]
-            backward_imag = psi_imag[(i - 1 if i > 0 else dim - 1)]
+            backward_imag = psi_imag[(i - 1) % dim]
             
-            lap_real[i] = (forward_real - 2 * psi_real[i] + backward_real) / epsilon ** 2
-            lap_imag[i] = (forward_imag - 2 * psi_imag[i] + backward_imag) / epsilon ** 2
+            lap_real[i] = (forward_real - 2 * psi_real[i] + backward_real) / (h * h)
+            lap_imag[i] = (forward_imag - 2 * psi_imag[i] + backward_imag) / (h * h)
         
         return lap_real, lap_imag
     
     def compute_acceleration(self, psi: WavefunctionState, dt: float) -> List[float]:
-        """Compute d²Ψ/dt² from the UFIE.
+        """Compute d^2 Psi/dt^2 from the UFIE.
         
         The acceleration term combines:
-            1. Wave propagation: c²∇²_ψ Ψ (dispersion relation ω = ck)
-            2. Damping: -α(1 - ᵣ) · ∂Ψ/∂t (friction toward equilibrium)
-            3. Self-interaction: β|Ψ|²Ψ (nonlinear Kerr-like focusing)
-            4. External fields: Σ Eᵢ(x,t) (environmental perturbation)
+            1. Wave propagation: c^2 * laplacian(Psi)  (dispersion)
+            2. Damping: -alpha * (1 - norm) * velocity  (friction)
+            3. Self-interaction: beta * |Psi|^2 * Psi  (nonlinear focusing)
+            4. External fields: E_i(x,t)  (environmental perturbation)
+            
+        Returns real-valued acceleration (imaginary part is zero in this
+        formulation since the wavefunction amplitudes encode both real and
+        imaginary parts directly).
         """
-        # Step 1: Laplacian on real and imaginary parts
+        n = len(psi.amplitudes)
         real = [a[0] for a in psi.amplitudes]
         imag = [a[1] for a in psi.amplitudes]
         
+        # Laplacian on real and imaginary parts
         lap_real, lap_imag = self.laplacian(real, imag)
         
-        # Step 2: Damping term — α(1 - ᵣ) · dΨ/dt
+        # Damping term: friction proportional to deviation from unit norm
         r = psi.norm
         damping_factor = self.alpha * (1.0 - r)
         
-        # Step 3: Self-interaction — β|Ψ|²Ψ
+        # Self-interaction: beta * |Psi|^2 * Psi (Kerr-like nonlinear)
         norm_sq = sum(a * a + b * b for a, b in psi.amplitudes)
-        self_int_real = [self.SELF_INTERACTION * norm_sq * a for a in real]
-        self_int_imag = [self.SELF_INTERACTION * norm_sq * b for b in imag]
         
-        # Step 4: External field perturbation (environmental input as sinusoidal drive)
-        external_real = [0.01 * math.sin(psi.phase + i * 0.5) for i in range(len(real))]
-        external_imag = [0.01 * math.cos(psi.phase + i * 0.5) for i in range(len(imag))]
+        # External field: sinusoidal drive to break symmetry
+        ext = [0.001 * math.sin(psi.phase + i * 0.5) for i in range(n)]
         
-        # Combine all terms: a = c²∇²ψ - α(1-r)dψ/dt + β|ψ|²ψ + E
-        accel_real = [
-            self.c ** 2 * lap_real[i] 
-            - damping_factor * (real[i])  # simplified friction on real part
-            + self_int_real[i] 
-            + external_real[i]
-            for i in range(len(real))
-        ]
+        # Combine: a = c^2 * laplacian - damping * amplitude + beta * |psi|^2 * psi + E
+        accel = []
+        for i in range(n):
+            val = (self.c ** 2 * lap_real[i]
+                   - damping_factor * real[i]
+                   + self.SELF_INTERACTION * norm_sq * real[i]
+                   + ext[i])
+            accel.append(val)
         
-        accel_imag = [
-            self.c ** 2 * lap_imag[i] 
-            - damping_factor * (imag[i])
-            + self_int_imag[i] 
-            + external_imag[i]
-            for i in range(len(imag))
-        ]
-        
-        # Return combined acceleration as a single list of complex accelerations
-        return [accel_real[i] + accel_imag[i] for i in range(len(real))]
+        return accel
     
     def evolve_step(self, psi: WavefunctionState, dt: float) -> WavefunctionState:
-        """Perform one Störmer-Verlet integration step.
+        """Perform one Störmer-Verlet (Strang-split) integration step.
         
-        The Störmer-Verlet (Strang-split) method is a symplectic integrator that 
-        conserves the Hamiltonian to O(dt²) error — critical for long-term 
-        stability of wavefunction evolution on compact manifolds like T⁹.
+        This is a symplectic integrator that conserves the Hamiltonian to O(dt^2)
+        error.  The splitting is:
+            1. Half-step position: psi += (dt/2) * velocity
+            2. Full-step velocity: velocity += dt * acceleration(psi)
+            3. Half-step position: psi += (dt/2) * velocity
         
-        Splitting:
-            H = T(psi, pi) + V(psi)   where π is conjugate momentum
-            1. Half-step in position: psi ← psi + (dt/2) · π/m
-            2. Full-step in velocity: π ← π - dt · ∇V(psi)
-            3. Half-step in position: psi ← psi + (dt/2) · π/m
-        
-        This preserves volume in phase space and ensures |Ψ| stays bounded.
+        This preserves phase-space volume and keeps |Psi| bounded.
         """
-        # Current amplitudes as separate real/imaginary components
-        velocity_real = [a[0] for a in psi.amplitudes]  # dΨ/dt ≈ current velocity
-        velocity_imag = [a[1] for a in psi.amplitudes]
+        n = len(psi.amplitudes)
         
-        # Compute acceleration from UFIE (Step 1: potential gradient)
-        accel_real = self.compute_acceleration(psi, dt)
+        # Current state
+        psi_real = [a[0] for a in psi.amplitudes]
+        psi_imag = [a[1] for a in psi.amplitudes]
         
-        # Half-step position update: ψ(t + dt/2) = ψ(t) + (dt/2) · v(t)
-        new_real = [psi.amplitudes[i][0] + 0.5 * dt * velocity_real[i] for i in range(len(psi.amplitudes))]
-        new_imag = [psi.amplitudes[i][1] + 0.5 * dt * velocity_imag[i] for i in range(len(psi.amplitudes))]
+        # Initialize velocity from amplitudes (first step: v = 0, then v = a * dt)
+        if not hasattr(self, '_velocity_real') or self._velocity_real is None or len(self._velocity_real) != n:
+            self._velocity_real = [0.0] * n
+            self._velocity_imag = [0.0] * n
         
-        # Full-step momentum update: π(t + dt) = π(t) - dt · ∇V(ψ(t+dt/2))
-        new_accel = self.compute_acceleration(
-            WavefunctionState(amplitudes=[[new_real[i], new_imag[i]] for i in range(len(new_real))]),
-            dt
+        # Step 1: Half-step position update
+        for i in range(n):
+            psi_real[i] += 0.5 * dt * self._velocity_real[i]
+            psi_imag[i] += 0.5 * dt * self._velocity_imag[i]
+        
+        # Step 2: Compute acceleration at new position, full-step velocity
+        accel = self.compute_acceleration(
+            WavefunctionState(amplitudes=[[psi_real[i], psi_imag[i]] for i in range(n)]),
+            dt,
         )
+        for i in range(n):
+            # Velocity update: v += dt * a (applied to real part only;
+            # imaginary part of acceleration is zero in this formulation)
+            self._velocity_real[i] += dt * accel[i]
         
-        # Apply half-step momentum correction then full position update
-        corrected_real = [new_real[i] + dt * (accel_real[i] / 2.0) for i in range(len(new_real))]
-        corrected_imag = [new_imag[i] + dt * (1.0 if isinstance(new_accel[i], complex) else new_imag[i]) for i in range(len(new_imag))]
-        
-        # Reconstruct final state — normalize to maintain unit norm
-        final_amplitudes = [[corrected_real[i], corrected_imag[i]] for i in range(len(corrected_real))]
+        # Step 3: Half-step position update
+        for i in range(n):
+            psi_real[i] += 0.5 * dt * self._velocity_real[i]
+            psi_imag[i] += 0.5 * dt * self._velocity_imag[i]
         
         # Create new wavefunction and normalize (preserves probability conservation)
         new_psi = WavefunctionState(
-            amplitudes=final_amplitudes,
-            phase=psi.phase + dt * 0.1,  # Small phase drift each step
-            dimension=self.dimension
+            amplitudes=[[psi_real[i], psi_imag[i]] for i in range(n)],
+            phase=psi.phase + dt * 0.1,
+            dimension=self.dimension,
         )
         new_psi.normalize()
         
