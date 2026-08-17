@@ -22,6 +22,7 @@ from tensor_backend import TensorBackend
 from agent import SelfReferentialAgent
 from archive import ArchiveManager
 from evaluator import Evaluator
+from neurotransmitters import AutonomousBehavioralLoop
 
 
 def run_evolution_loop(
@@ -57,12 +58,19 @@ def run_evolution_loop(
     evaluator = Evaluator(tensor_backend, config.get("evaluator", {}))
     
     print("[4/5] Initializing self-referential agent...")
+    abl_config = config.get("abl")
+    abl = AutonomousBehavioralLoop(abl_config) if abl_config else None
     agent = SelfReferentialAgent(
         tensor_backend=tensor_backend,
         archive_manager=archive_manager,
         evaluator=evaluator,
         config=config.get("agent", {}),
     )
+    if abl is not None:
+        agent._abl = abl  # attach behavioral loop for dynamic temperature control
+        print("  Autonomous Behavioral Loop: ENABLED (dopamine/serotonin/ATP/boredom)")
+    else:
+        print("  Autonomous Behavioral Loop: DISABLED (--no-abl)")
     
     print("[5/5] Setting up evolution parameters...")
     max_generations = config.get("max_generations", 10)
@@ -75,6 +83,7 @@ def run_evolution_loop(
     print(f"  Parents per generation: {parents_per_generation}")
     print(f"  Benchmark tasks per eval: {benchmark_tasks_per_eval}")
     print(f"  Selection method: {selection_method}")
+    print(f"  Behavioral loop: {'ON' if abl is not None else 'OFF'}")
     
     # Evolution loop
     print("\n" + "=" * 60)
@@ -137,9 +146,26 @@ def run_evolution_loop(
             fitness = summary.pass_rate
             novelty = archive_manager.compute_novelty(agent.source_code)
             
+            # ── Autonomous Behavioral Loop feedback ───────────────────────
+            # Feed the evaluation result into the neurochemical modulators
+            # so dopamine, serotonin, ATP, and boredom dynamically shape the
+            # next generation's temperature and learning rate.
+            neuro_state = {}
+            if abl is not None:
+                neuro_state = abl.on_reward(fitness, expected=0.0)
+                abl.on_novelty(novelty)
+                # Approximate token cost from inference latency (rough proxy)
+                abl.on_inference(int(summary.avg_latency_ms))
+            
             print(f"  Pass rate: {summary.pass_rate:.4f}")
             print(f"  Novelty: {novelty:.4f}")
             print(f"  Avg latency: {summary.avg_latency_ms:.2f}ms")
+            if neuro_state:
+                print(f"  [ABL] dopamine={neuro_state['dopamine']:.3f} "
+                      f"serotonin={neuro_state['stability']:.3f} "
+                      f"atp={neuro_state['atp_fraction']:.3f} "
+                      f"temp_mult={neuro_state['temperature_mult']:.3f} "
+                      f"lr_mult={neuro_state['lr_multiplier']:.3f}")
             
             # Add to archive
             import uuid
@@ -174,6 +200,16 @@ def run_evolution_loop(
                 "avg_latency_ms": summary.avg_latency_ms,
                 "checkpoint_path": checkpoint_path,
             }
+            # Attach Autonomous Behavioral Loop state when active
+            if neuro_state:
+                gen_result["abl"] = {
+                    "dopamine": neuro_state["dopamine"],
+                    "serotonin": neuro_state["stability"],
+                    "atp_fraction": neuro_state["atp_fraction"],
+                    "boredom": neuro_state.get("boredom", 0.0),
+                    "temperature_mult": neuro_state["temperature_mult"],
+                    "lr_multiplier": neuro_state["lr_multiplier"],
+                }
             evolution_log.append(gen_result)
         
         generation_elapsed = time.time() - generation_start
@@ -256,6 +292,12 @@ def main():
         default=None,
         help="Tensor-Engine HTTP server URL for parallel inference",
     )
+    parser.add_argument(
+        "--no-abl",
+        action="store_true",
+        default=False,
+        help="Disable Autonomous Behavioral Loop (dopamine/serotonin/ATP/boredom)",
+    )
     
     args = parser.parse_args()
     
@@ -286,7 +328,16 @@ def main():
             "max_versions": 100,
             "safety_check": True,
         },
+        "abl": {
+            "baseline_window": 20,
+            "serotonin_window": 30,
+            "initial_atp": 1000.0,
+            "boredom_window": 15,
+        },
     }
+    
+    if args.no_abl:
+        config.pop("abl", None)
     
     if args.server_url:
         config["backend"]["server_url"] = args.server_url

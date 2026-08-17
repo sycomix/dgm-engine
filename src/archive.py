@@ -22,6 +22,12 @@ try:
 except ImportError:
     PQ_CRYPTO_AVAILABLE = False
 
+try:
+    from .hilbert_curve import SkillingHilbert9D, HilbertMemoryMapper
+    HILBERT_AVAILABLE = True
+except ImportError:
+    HILBERT_AVAILABLE = False
+
 
 @dataclass
 class AgentRecord:
@@ -126,6 +132,10 @@ class ArchiveManager:
         # Post-quantum cryptographic signer
         self._pq_signer = PostQuantumArchiveSigner() if PQ_CRYPTO_AVAILABLE and pq_signing else None
         
+        # 9D Hilbert memory mapper for locality-aware eviction
+        self._hilbert_mapper = HilbertMemoryMapper(dimension=9, bits_per_dim=8) if HILBERT_AVAILABLE else None
+        self._agent_hilbert_indices: Dict[str, int] = {}  # agent_id -> hilbert_index
+        
         self._load_archive()
     
     def _load_archive(self):
@@ -208,6 +218,17 @@ class ArchiveManager:
         )
         
         self._agents[id] = record
+        
+        # Compute Hilbert memory index from agent features for locality-aware eviction.
+        # The9D coordinate encodes: [fitness, novelty, version, code_hash, timestamp,
+        # latency, parent_count, signature_strength, entropy].
+        if self._hilbert_mapper is not None:
+            try:
+                coords = self._agent_to_hilbert_coords(record)
+                hi = self._hilbert_mapper.curve.coordinate_to_index(coords)
+                self._agent_hilbert_indices[id] = hi.index
+            except Exception:
+                pass  # Non-fatal: fall back to fitness-based eviction
         
         # Sign with post-quantum crypto if available
         if self._pq_signer is not None:
@@ -355,8 +376,56 @@ class ArchiveManager:
             "archive_size": len(agents),
         }
     
+    def _agent_to_hilbert_coords(self, record: AgentRecord) -> List[int]:
+        """Map an AgentRecord to 9D integer coordinates for the Hilbert curve.
+        
+        Each dimension encodes a normalized feature of the agent:
+        0: fitness, 1: novelty, 2: version, 3: code hash entropy,
+        4: timestamp (relative), 5: parent count, 6: diff hash entropy,
+        7: code length, 8: metadata richness.
+        """
+        max_coord = (1 << 8) - 1  # bits_per_dim=8 → [0, 255]
+        
+        def _norm(val: float, lo: float = 0.0, hi: float = 1.0) -> int:
+            """Normalize a value to [0, max_coord]."""
+            if hi <= lo:
+                return max_coord // 2
+            frac = max(0.0, min(1.0, (val - lo) / (hi - lo)))
+            return int(frac * max_coord)
+        
+        # Entropy of a hex string (proxy for code complexity)
+        def _hex_entropy(h: str) -> float:
+            if not h:
+                return 0.0
+            freq = {}
+            for c in h:
+                freq[c] = freq.get(c, 0) + 1
+            length = len(h)
+            import math as _m
+            ent = -sum((cnt / length) * _m.log2(cnt / length) for cnt in freq.values())
+            return ent  # max ~4 for hex chars
+        
+        return [
+            _norm(record.benchmark_score, 0.0, 1.0),
+            _norm(record.novelty_metric, 0.0, 1.0),
+            _norm(record.version, 0, 100),
+            _norm(_hex_entropy(record.diff_hash), 0.0, 4.0),
+            _norm(record.timestamp, record.timestamp - 86400, record.timestamp),
+            _norm(len(record.parent_ids), 0, 10),
+            _norm(_hex_entropy(record.id), 0.0, 4.0),
+            _norm(len(record.source_code), 0, 50000),
+            _norm(len(record.metadata or {}), 0, 20),
+        ]
+    
     def _evict_if_needed(self):
-        """Remove oldest/least valuable agents if archive exceeds size limit."""
+        """Remove agents if archive exceeds size limit.
+        
+        When the Hilbert memory mapper is available and agents have been
+        indexed, uses locality-aware eviction: agents furthest from their
+        nearest neighbor in Hilbert space are evicted first (outliers that
+        contribute least to exploration diversity).  Falls back to fitness-
+        based eviction when Hilbert indices are unavailable.
+        """
         if len(self._agents) <= self.MAX_ARCHIVE_SIZE:
             return
         
@@ -371,14 +440,47 @@ class ArchiveManager:
         for agent in sorted_agents[:self.SLIDING_WINDOW_SIZE]:
             protected_ids.add(agent.id)
         
-        # Remove lowest fitness agents outside the protected window
         candidates = [a for a in sorted_agents if a.id not in protected_ids]
-        candidates.sort(key=lambda a: a.benchmark_score)
+        
+        # Try Hilbert-based eviction (most isolated first)
+        if self._hilbert_mapper is not None and self._agent_hilbert_indices:
+            # Build (id, hilbert_index, fitness) tuples for candidates
+            indexed = []
+            for a in candidates:
+                hi = self._agent_hilbert_indices.get(a.id)
+                if hi is not None:
+                    indexed.append((a.id, hi, a.benchmark_score))
+                else:
+                    indexed.append((a.id, -1, a.benchmark_score))
+            
+            # Sort by Hilbert index for nearest-neighbor queries
+            indexed.sort(key=lambda x: x[1])
+            
+            # Compute nearest-neighbor distance for each candidate
+            nn_distances = []
+            for i, (aid, hi, fitness) in enumerate(indexed):
+                min_dist = float("inf")
+                for j, (bid, hj, _) in enumerate(indexed):
+                    if i != j:
+                        dist = abs(hi - hj)
+                        min_dist = min(min_dist, dist)
+                nn_distances.append((aid, min_dist, fitness))
+            
+            # Evict most isolated first; break ties by lowest fitness
+            nn_distances.sort(key=lambda x: (-x[1], x[2]))
+        else:
+            # Fallback: evict lowest fitness first
+            nn_distances = [(a.id, 0.0, a.benchmark_score) for a in candidates]
+            nn_distances.sort(key=lambda x: x[2])
         
         # Evict until we're at capacity
-        while len(self._agents) > self.MAX_ARCHIVE_SIZE and candidates:
-            victim = candidates.pop(0)
-            del self._agents[victim.id]
+        evict_idx = 0
+        while len(self._agents) > self.MAX_ARCHIVE_SIZE and evict_idx < len(nn_distances):
+            victim_id = nn_distances[evict_idx][0]
+            evict_idx += 1
+            if victim_id in self._agents:
+                del self._agents[victim_id]
+                self._agent_hilbert_indices.pop(victim_id, None)
     
     def _tournament_selection(
         self,

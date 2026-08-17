@@ -95,6 +95,7 @@ class SelfReferentialAgent:
         self._version_history: List[AgentVersion] = []
         self._current_version: int = 0
         self._safety_checker = SafetyChecker()
+        self._abl = None  # AutonomousBehavioralLoop, set by main.py
         
         # Initialize with a base agent template
         self._initialize_base_agent()
@@ -165,6 +166,16 @@ class DarwinGödelAgent:
         # Generate modification prompt
         prompt = self._build_evolution_prompt(prompt_template)
         
+        # Determine sampling temperature: if the Autonomous Behavioral Loop
+        # is attached, use its dynamically adjusted temperature (modulated by
+        # dopamine, serotonin, ATP, and boredom).  Otherwise fall back to the
+        # configured base temperature.
+        base_temp = self.config.get("temperature", 0.7)
+        if self._abl is not None:
+            temp = self._abl.get_temperature(base_temp)
+        else:
+            temp = base_temp
+        
         # Run inference to generate diff
         messages = [
             {
@@ -190,7 +201,7 @@ Return ONLY the modified Python code, wrapped in triple backticks.""",
             result = self.tensor_backend.inference(
                 messages=messages,
                 max_tokens=2048,
-                temperature=0.7,
+                temperature=temp,
             )
             
             new_code = self._extract_code_from_response(result)
