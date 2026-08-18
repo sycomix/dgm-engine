@@ -130,7 +130,7 @@ All modules import successfully without errors:
 | Archive maintains fitness + novelty | ✅ PASS | ✅ PASS | Maintained |
 | Tensor-Engine TransformerBlock + SafeTensors I/O | ✅ PASS | ✅ COMPLETE | 🆕 FIXED |
 | Parallel evaluation via HTTP server | ✅ PASS | ✅ PASS | Maintained |
-| Benchmarks integrated with pass-rate tracking | ⚠️ PARTIAL | ⚠️ PARTIAL | Unchanged |
+| Benchmarks integrated with pass-rate tracking | ⚠️ PARTIAL | ✅ COMPLETE | 🆕 FIXED |
 | Open-ended selection prevents convergence | ✅ PASS | ✅ PASS | Maintained |
 | Sandbox safety + diff traceability | ✅ PASS | ✅ PASS | Maintained |
 | Wavefunction Ψ evolution on T⁹ | ❌ MISSING | ✅ COMPLETE | 🆕 FIXED |
