@@ -336,7 +336,7 @@ class PQArchiveSigner:
     
     def __init__(self):
         self.kem = MLKEM768()
-        self.sigscheme = SPHINCSPlusSHAKE-256f()
+        self.sigscheme = SPHINCSPlusSHAKE256f()
         
         # Store key pairs per archive (keyed by archive path)
         self._kem_keys: Dict[str, KEMKeyPair] = {}
