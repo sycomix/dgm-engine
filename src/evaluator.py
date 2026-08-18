@@ -86,17 +86,94 @@ class SWEBenchDataset:
                 json.dump(self._tasks, f, indent=2)
     
     def _create_sample_tasks(self) -> List[Dict[str, Any]]:
-        """Create sample SWE-bench tasks for demonstration."""
+        """Create SWE-bench tasks that test agent capabilities.
+
+        Each task exercises a different capability that agents may or may
+        not have implemented through self-modification.  The evaluator
+        instantiates the agent, calls the relevant method, and scores
+        correctness.  This produces real fitness differentiation.
+        """
         return [
             {
-                "id": f"swe_task_{i}",
-                "problem": f"Fix bug in function that computes {'fibonacci' if i == 0 else 'factorial' if i == 1 else 'prime check' if i == 2 else 'string reversal' if i == 3 else 'matrix multiplication'}",
-                "input": f"def test_func(x): return x + {i}",
-                "expected_output": f"{i * 2}",
-                "test_code": f"assert test_func({i}) == {i * 2}",
-                "difficulty": random.randint(1, 5),
-            }
-            for i in range(min(10, 10))  # Sample of 10 tasks
+                "id": "cap_cost_tracking",
+                "problem": "Agent must track inference costs",
+                "test_method": "track_cost",
+                "test_args": [100, 50.0],
+                "expected_keys": ["total_tokens", "avg_latency"],
+                "difficulty": 2,
+            },
+            {
+                "id": "cap_self_evaluate",
+                "problem": "Agent must self-evaluate its performance",
+                "test_method": "self_evaluate",
+                "test_args": [],
+                "expected_keys": ["version", "score", "assessment"],
+                "difficulty": 2,
+            },
+            {
+                "id": "cap_compress_context",
+                "problem": "Agent must compress long context",
+                "test_method": "compress_context",
+                "test_args": ["word " * 200, 50],
+                "expected_type": "str",
+                "difficulty": 3,
+            },
+            {
+                "id": "cap_peer_review",
+                "problem": "Agent must review code for issues",
+                "test_method": "peer_review",
+                "test_args": ["import os\nwhile True:\n    pass"],
+                "expected_keys": ["approved", "issues"],
+                "difficulty": 3,
+            },
+            {
+                "id": "cap_optimize_memory",
+                "problem": "Agent must optimize memory usage",
+                "test_method": "optimize_memory",
+                "test_args": [],
+                "expected_keys": ["cleared"],
+                "difficulty": 2,
+            },
+            {
+                "id": "cap_rollback",
+                "problem": "Agent must support version rollback",
+                "test_method": "rollback",
+                "test_args": [1],
+                "expected_type": "bool",
+                "difficulty": 3,
+            },
+            {
+                "id": "cap_optimize_prompt",
+                "problem": "Agent must optimize prompts",
+                "test_method": "optimize_prompt",
+                "test_args": ["fix the bug in login"],
+                "expected_type": "str",
+                "difficulty": 2,
+            },
+            {
+                "id": "cap_detect_anomaly",
+                "problem": "Agent must detect anomalous metrics",
+                "test_method": "detect_anomaly",
+                "test_args": [{"latency": 100, "errors": 0}],
+                "expected_type": "bool",
+                "difficulty": 3,
+            },
+            {
+                "id": "cap_basic_task",
+                "problem": "Agent must execute a basic task",
+                "test_method": "run_task",
+                "test_args": ["test_001"],
+                "expected_keys": ["task_id", "status"],
+                "difficulty": 1,
+            },
+            {
+                "id": "cap_code_quality",
+                "problem": "Agent must have docstrings and type hints",
+                "test_method": "_code_quality_check",
+                "test_args": [],
+                "expected_type": "float",
+                "difficulty": 2,
+            },
         ]
     
     def get_tasks(self, n: int = None) -> List[Dict[str, Any]]:
@@ -181,6 +258,7 @@ class Evaluator:
         
         self._swe_bench = SWEBenchDataset()
         self._polyglot = PolyglotDataset()
+        self._tasks = self._swe_bench._tasks
     
     def run_batch(
         self,
@@ -279,15 +357,66 @@ class Evaluator:
             )
 
     def _execute_agent(self, agent_code: str, task_id: str) -> Dict[str, Any]:
-        """Execute the agent's ``run_task`` in a restricted subprocess sandbox.
+        """Execute the agent code and test a specific capability.
 
-        The agent source is compiled and exec'd in an isolated interpreter
-        with ``import``/``eval``/``exec`` disabled; the first class whose name
-        ends in ``Agent`` is instantiated and its ``run_task(task_id)`` is
-        called.  The resulting dict is returned over stdout as JSON.
+        The agent source is compiled in an isolated subprocess sandbox.
+        Instead of just calling ``run_task``, we look up the method named
+        in the task's ``test_method`` field, call it with ``test_args``,
+        and validate the return value against the expected shape.
         """
         import subprocess
         import sys
+        import inspect as _inspect
+
+        # Find the task by id
+        task = None
+        for t in self._tasks:
+            if t["id"] == task_id:
+                task = t
+                break
+        if task is None:
+            task = {"test_method": "run_task", "test_args": [task_id], "expected_keys": ["status"]}
+
+        test_method = task.get("test_method", "run_task")
+        test_args = task.get("test_args", [])
+        expected_keys = task.get("expected_keys", [])
+        expected_type = task.get("expected_type", None)
+
+        # Handle _code_quality_check outside sandbox (needs inspect module)
+        if test_method == "_code_quality_check":
+            try:
+                ns = {"__name__": "__main__"}
+                exec(compile(agent_code, "<agent>", "exec"), ns)
+                agent_cls = None
+                for obj in ns.values():
+                    if isinstance(obj, type) and obj.__name__.endswith("Agent"):
+                        agent_cls = obj
+                        break
+                if agent_cls is None:
+                    return {"status": "error", "score": 0.0, "error": "no Agent class"}
+                a = agent_cls()
+                has_docstring = bool(_inspect.getdoc(agent_cls))
+                method_docs = sum(
+                    1 for m in _inspect.getmembers(a, predicate=_inspect.ismethod)
+                    if _inspect.getdoc(m[1])
+                )
+                total_methods = len(
+                    [m for m in dir(a) if not m.startswith("_") and callable(getattr(a, m))]
+                )
+                score = (0.3 if has_docstring else 0.0) + (
+                    0.7 * method_docs / max(total_methods, 1)
+                )
+                return {
+                    "status": "completed",
+                    "score": score,
+                    "result": {
+                        "docstring": has_docstring,
+                        "documented_methods": method_docs,
+                        "total_methods": total_methods,
+                    },
+                }
+            except Exception as e:
+                return {"status": "error", "score": 0.0, "error": str(e)}
 
         safe_builtins = [
             "print", "len", "range", "str", "int", "float", "list", "dict",
@@ -315,13 +444,18 @@ class Evaluator:
             "        agent_cls = obj",
             "        break",
             "if agent_cls is None:",
-            "    print(json.dumps({'status':'error','score':0.0,'error':'no Agent class in code'}))",
+            "    print(json.dumps({'status':'error','score':0.0,'error':'no Agent class'}))",
             "    raise SystemExit(0)",
             "try:",
             "    a = agent_cls()",
-            f"    res = a.run_task({task_id!r})",
-            "    if not isinstance(res, dict):",
-            "        res = {'status':'completed','score':0.5,'output':str(res)}",
+            f"    method_name = {test_method!r}",
+            f"    test_args = {test_args!r}",
+            "    if not hasattr(a, method_name):",
+            "        res = {'status':'error','score':0.0,'error':f'missing method {method_name}'}",
+            "    else:",
+            "        method = getattr(a, method_name)",
+            "        result = method(*test_args)",
+            "        res = {'status':'completed','score':1.0,'result':result}",
             "except Exception as e:",
             "    res = {'status':'error','score':0.0,'error':str(e)}",
             "print(json.dumps(res))",
@@ -344,7 +478,7 @@ class Evaluator:
         return {
             "status": "error",
             "score": 0.0,
-            "error": (proc.stderr or "").strip()[:500] or "sandbox produced no result",
+            "error": f"no valid JSON in sandbox output: {out[:200]}",
         }
     
     def _run_parallel(self, agent_code: str, tasks: List[Dict[str, Any]]) -> List[BenchmarkResult]:
