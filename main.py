@@ -9,6 +9,7 @@ Runs the full self-improvement evolution loop:
 """
 
 import json
+import os
 import time
 import argparse
 from pathlib import Path
@@ -24,6 +25,7 @@ from archive import ArchiveManager
 from evaluator import Evaluator, DockerEvaluator
 from neurotransmitters import AutonomousBehavioralLoop
 from wavefunction import WavefunctionEngine
+from llm_client import ExternalLLMClient
 
 
 def run_evolution_loop(
@@ -66,6 +68,27 @@ def run_evolution_loop(
     else:
         print("  Docker evaluation: DISABLED (use --use-docker to enable)")
     
+    # External LLM for hybrid self-modification (optional)
+    external_llm = None
+    if config.get("external_llm"):
+        api_key = config.get("api_key") or os.environ.get("EXTERNAL_LLM_API_KEY", "")
+        if api_key:
+            external_llm = ExternalLLMClient(
+                api_url=config["external_llm"],
+                api_key=api_key,
+                model=config.get("llm_model", "cryptonaut/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive:IQ3_M"),
+                max_tokens=2048,
+                temperature=0.7,
+            )
+            external_llm.deprecation.external_budget = config.get("external_budget", 100)
+            print(f"  External LLM: ENABLED ({config['external_llm']})")
+            print(f"  Model: {config.get('llm_model', 'default')}")
+            print(f"  Budget: {external_llm.deprecation.external_budget} calls")
+        else:
+            print("  External LLM: FAILED (no API key provided)")
+    else:
+        print("  External LLM: DISABLED (use --external-llm to enable)")
+    
     # Initialize the wavefunction engine for UFIE evolution on T⁹
     wf_engine = WavefunctionEngine(dimension=9, dt=0.01)
     
@@ -83,6 +106,10 @@ def run_evolution_loop(
         print("  Autonomous Behavioral Loop: ENABLED (dopamine/serotonin/ATP/boredom)")
     else:
         print("  Autonomous Behavioral Loop: DISABLED (--no-abl)")
+    
+    if external_llm is not None:
+        agent._external_llm = external_llm
+        print("  External LLM: ATTACHED (hybrid self-modification enabled)")
     
     print("[5/5] Setting up evolution parameters...")
     max_generations = config.get("max_generations", 10)
@@ -142,12 +169,19 @@ def run_evolution_loop(
             tasks = dataset.get_tasks(n=benchmark_tasks_per_eval)
             task_ids = [t.get("id", t.get("task_id", str(i))) for i, t in enumerate(tasks)]
 
-            # Self-modify
-            new_code = agent.self_modify(
-                prompt_template=config.get("prompt_template", "evolution_prompt_v1"),
-                task_ids=task_ids,
-                failed_tasks=last_failed if generation > 1 else [],
-            )
+            # Self-modify (hybrid: external LLM generates, internal scores)
+            if external_llm is not None:
+                new_code = agent.self_modify_hybrid(
+                    prompt_template=config.get("prompt_template", "evolution_prompt_v1"),
+                    task_ids=task_ids,
+                    failed_tasks=last_failed if generation > 1 else [],
+                )
+            else:
+                new_code = agent.self_modify(
+                    prompt_template=config.get("prompt_template", "evolution_prompt_v1"),
+                    task_ids=task_ids,
+                    failed_tasks=last_failed if generation > 1 else [],
+                )
             
             if not new_code:
                 print("  No modification generated, skipping evaluation")
@@ -298,12 +332,16 @@ def run_evolution_loop(
     # Save evolution log
     log_path = Path("data/evolution_log.json")
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_data = {
+        "config": config,
+        "results": evolution_log,
+        "archive_stats": stats,
+    }
+    if external_llm is not None:
+        log_data["external_llm_stats"] = external_llm.get_stats()
+        log_data["deprecation_log"] = agent._deprecation_log
     with open(log_path, 'w') as f:
-        json.dump({
-            "config": config,
-            "results": evolution_log,
-            "archive_stats": stats,
-        }, f, indent=2)
+        json.dump(log_data, f, indent=2)
     
     print(f"\nEvolution log saved to {log_path}")
     
@@ -372,6 +410,30 @@ def main():
         default=False,
         help="Use Docker for evaluation (real isolation, more realistic tests)",
     )
+    parser.add_argument(
+        "--external-llm",
+        type=str,
+        default=None,
+        help="External LLM API URL for hybrid self-modification (OpenAI-compatible)",
+    )
+    parser.add_argument(
+        "--api-key",
+        type=str,
+        default=None,
+        help="API key for external LLM (or set EXTERNAL_LLM_API_KEY env var)",
+    )
+    parser.add_argument(
+        "--llm-model",
+        type=str,
+        default="cryptonaut/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive:IQ3_M",
+        help="Model name for external LLM",
+    )
+    parser.add_argument(
+        "--external-budget",
+        type=int,
+        default=100,
+        help="Max external LLM calls before self-deprecation (default: 100)",
+    )
     
     args = parser.parse_args()
     
@@ -381,6 +443,10 @@ def main():
         "benchmark_tasks": args.benchmark_tasks,
         "selection_method": args.selection_method,
         "use_docker": args.use_docker,
+        "external_llm": args.external_llm,
+        "api_key": args.api_key,
+        "llm_model": args.llm_model,
+        "external_budget": args.external_budget,
         "backend": {
             "backend": args.backend,
             "model_path": args.model_path,

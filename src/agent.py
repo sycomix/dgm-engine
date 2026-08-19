@@ -97,6 +97,9 @@ class SelfReferentialAgent:
         self._safety_checker = SafetyChecker()
         self._abl = None  # AutonomousBehavioralLoop, set by main.py
         self._psi_state: Optional[Dict[str, Any]] = None  # wavefunction Ψ checkpoint
+        self._external_llm = None  # ExternalLLMClient, set by main.py
+        self._last_failed_tasks: List[str] = []
+        self._deprecation_log: List[Dict[str, Any]] = []
         
         # Initialize with a base agent template
         self._initialize_base_agent()
@@ -337,6 +340,144 @@ class DarwinGödelAgent:
         except Exception as e:
             print(f"Self-modification failed: {e}")
             return None
+
+    def self_modify_hybrid(
+        self,
+        prompt_template: str = "evolution_prompt_v1",
+        task_ids: Optional[List[str]] = None,
+        failed_tasks: Optional[List[str]] = None,
+    ) -> Optional[str]:
+        """Hybrid self-modification: external LLM generates, internal model scores.
+        
+        When the external LLM is available and not yet deprecated:
+          1. External LLM generates a new code version
+          2. Internal model scores both old and new code via perplexity
+          3. If new code scores better (or close enough), accept it
+          4. Track comparison for self-deprecation
+        
+        When external LLM is deprecated or unavailable:
+          Falls back to the internal mutation pool.
+        """
+        if self._external_llm is None:
+            return self.self_modify(
+                prompt_template=prompt_template,
+                task_ids=task_ids,
+                failed_tasks=failed_tasks,
+            )
+
+        deprecation = self._external_llm.deprecation
+
+        # Check if we should stop using external LLM
+        if deprecation.should_deprecate:
+            print("  [deprecation] Internal model is competent enough, using internal mutations")
+            self._deprecation_log.append({
+                "version": self._current_version,
+                "event": "deprecated_external",
+                "competence_ratio": deprecation.competence_ratio,
+            })
+            return self.self_modify(
+                prompt_template=prompt_template,
+                task_ids=task_ids,
+                failed_tasks=failed_tasks,
+            )
+
+        old_code = self._source_code
+        failed = failed_tasks or getattr(self, '_last_failed_tasks', [])
+
+        # Ask external LLM for improvement
+        task_desc = f"tasks: {', '.join(task_ids or ['general'])}" if task_ids else "general improvement"
+        print(f"  [external] Calling LLM for code generation...")
+        response = self._external_llm.generate_code(
+            current_code=old_code,
+            task_description=task_desc,
+            failed_tasks=failed,
+        )
+
+        if response.error:
+            print(f"  [external] LLM call failed: {response.error}, falling back to internal")
+            return self.self_modify(
+                prompt_template=prompt_template,
+                task_ids=task_ids,
+                failed_tasks=failed_tasks,
+            )
+
+        # Extract valid Python from response
+        new_code = self._external_llm.extract_python_class(response.content)
+        if not new_code:
+            print("  [external] LLM produced invalid Python, falling back to internal")
+            return self.self_modify(
+                prompt_template=prompt_template,
+                task_ids=task_ids,
+                failed_tasks=failed_tasks,
+            )
+
+        # Safety check
+        if self.config.get("safety_check", True):
+            is_valid, errors = self._safety_checker.check(new_code, old_code)
+            if not is_valid:
+                fixed = self._try_fix_code(new_code)
+                if fixed:
+                    is_valid, errors = self._safety_checker.check(fixed, old_code)
+                    if is_valid:
+                        new_code = fixed
+                    else:
+                        print(f"  [safety] LLM code rejected: {errors[0]}")
+                        return self.self_modify(
+                            prompt_template=prompt_template,
+                            task_ids=task_ids,
+                            failed_tasks=failed,
+                        )
+                else:
+                    print(f"  [safety] LLM code rejected: {errors[0]}")
+                    return self.self_modify(
+                        prompt_template=prompt_template,
+                        task_ids=task_ids,
+                        failed_tasks=failed,
+                    )
+
+        # Score both versions with internal model
+        old_ppl = self._score_code(old_code)
+        new_ppl = self._score_code(new_code)
+
+        # Lower perplexity = better
+        old_score = 1.0 / (1.0 + old_ppl / 10.0)
+        new_score = 1.0 / (1.0 + new_ppl / 10.0)
+
+        deprecation.record_comparison(new_score, old_score)
+
+        accept = new_score >= old_score * 0.9  # accept if within 10% of old
+        if accept:
+            self._source_code = new_code
+            self._current_version += 1
+            version = AgentVersion(
+                version=self._current_version,
+                source_code=new_code,
+                timestamp=time.time(),
+                benchmark_score=new_score,
+                parent_version=self._current_version - 1,
+            )
+            self._version_history.append(version)
+            print(f"  [hybrid] Accepted LLM code (old_ppl={old_ppl:.2f}, new_ppl={new_ppl:.2f}) -> v{self._current_version}")
+            print(f"  [deprecation] ratio={deprecation.competence_ratio:.2f}, "
+                  f"budget_remaining={deprecation.external_budget - deprecation.total_external_calls}")
+            return new_code
+        else:
+            print(f"  [hybrid] Rejected LLM code (old_ppl={old_ppl:.2f}, new_ppl={new_ppl:.2f}), using internal mutation")
+            return self.self_modify(
+                prompt_template=prompt_template,
+                task_ids=task_ids,
+                failed_tasks=failed_tasks,
+            )
+
+    def _score_code(self, code: str) -> float:
+        """Score code using the internal model's perplexity (lower = better)."""
+        try:
+            model = self.tensor_backend._model
+            if model is None:
+                return 5.0
+            return model.score_perplexity(code[:512])
+        except Exception:
+            return 5.0
     
     def run_task(self, task_id: str) -> Dict[str, Any]:
         """Execute the agent's current code against a benchmark problem.
