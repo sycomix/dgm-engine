@@ -685,5 +685,290 @@ class Evaluator:
             raise ValueError(f"Unknown dataset: {name}")
 
 
+class DockerEvaluator:
+    """Evaluates agent code inside Docker containers for real isolation.
+    
+    Builds a lightweight Python image once, then runs each agent's code
+    in a fresh container per evaluation.  Tests are real Python coding
+    problems (not just capability checks).
+    """
+    
+    IMAGE_NAME = "dgm-eval:latest"
+    TIMEOUT = 30  # seconds per test
+    
+    # Tests that exercise the agent's own evolved methods in isolation
+    CODING_TASKS = [
+        {
+            "id": "docker_track_cost",
+            "name": "track_cost correctness",
+            "test": (
+                "a = Agent()\n"
+                "a.track_cost(10)\n"
+                "a.track_cost(20)\n"
+                "assert a._cost == 30, f'Expected 30, got {a._cost}'\n"
+                "a.track_cost(-5)\n"
+                "assert a._cost == 25, f'Expected 25, got {a._cost}'"
+            ),
+            "setup": (
+                "class Agent:\n"
+                "    def track_cost(self, amount):\n"
+                "        raise NotImplementedError"
+            ),
+        },
+        {
+            "id": "docker_self_evaluate",
+            "name": "self_evaluate returns dict with score",
+            "test": (
+                "a = Agent()\n"
+                "result = a.self_evaluate()\n"
+                "assert isinstance(result, dict), f'Expected dict, got {type(result)}'\n"
+                "assert 'score' in result, f'No score key in {result}'\n"
+                "assert 0.0 <= result['score'] <= 1.0, f'Score out of range: {result[\"score\"]}'"
+            ),
+            "setup": (
+                "class Agent:\n"
+                "    def self_evaluate(self):\n"
+                "        raise NotImplementedError"
+            ),
+        },
+        {
+            "id": "docker_compress_context",
+            "name": "compress_context reduces length",
+            "test": (
+                "a = Agent()\n"
+                "long_text = 'word ' * 200\n"
+                "result = a.compress_context(long_text)\n"
+                "assert isinstance(result, str), f'Expected str, got {type(result)}'\n"
+                "assert len(result) < len(long_text), f'Compression failed: {len(result)} >= {len(long_text)}'"
+            ),
+            "setup": (
+                "class Agent:\n"
+                "    def compress_context(self, text):\n"
+                "        raise NotImplementedError"
+            ),
+        },
+        {
+            "id": "docker_rollback",
+            "name": "rollback restores previous state",
+            "test": (
+                "a = Agent()\n"
+                "a.track_cost(100)\n"
+                "a.rollback()\n"
+                "assert a._cost == 0, f'Rollback failed: {a._cost}'"
+            ),
+            "setup": (
+                "class Agent:\n"
+                "    def __init__(self):\n"
+                "        self._cost = 0\n"
+                "        self._history = []\n"
+                "    def track_cost(self, amount):\n"
+                "        self._history.append(self._cost)\n"
+                "        self._cost += amount\n"
+                "    def rollback(self):\n"
+                "        raise NotImplementedError"
+            ),
+        },
+        {
+            "id": "docker_detect_anomaly",
+            "name": "detect_anomaly flags outliers",
+            "test": (
+                "a = Agent()\n"
+                "normal = [1, 2, 3, 4, 5]\n"
+                "anomaly = [1, 2, 3, 4, 100]\n"
+                "r1 = a.detect_anomaly(normal)\n"
+                "r2 = a.detect_anomaly(anomaly)\n"
+                "assert isinstance(r1, dict)\n"
+                "assert r2.get('has_anomaly', False) == True, f'Should detect anomaly in {anomaly}'"
+            ),
+            "setup": (
+                "class Agent:\n"
+                "    def detect_anomaly(self, data):\n"
+                "        raise NotImplementedError"
+            ),
+        },
+    ]
+    
+    def __init__(self):
+        self._image_ready = False
+    
+    def _ensure_image(self):
+        """Build the evaluation Docker image if needed."""
+        if self._image_ready:
+            return
+        
+        import subprocess
+        dockerfile = (
+            "FROM python:3.11-slim\n"
+            "WORKDIR /eval\n"
+            "COPY . /eval\n"
+            'CMD ["python", "-c", "print(1)"]\n'
+        )
+        
+        build_dir = Path(__file__).parent.parent / "data" / "docker_eval"
+        build_dir.mkdir(parents=True, exist_ok=True)
+        (build_dir / "Dockerfile").write_text(dockerfile)
+        (build_dir / "eval_runner.py").write_text(self._eval_script())
+        
+        try:
+            subprocess.run(
+                ["docker", "build", "-t", self.IMAGE_NAME, str(build_dir)],
+                capture_output=True, text=True, timeout=120,
+                check=True,
+            )
+            self._image_ready = True
+            print(f"Docker image {self.IMAGE_NAME} built successfully")
+        except Exception as e:
+            print(f"Docker build failed: {e}")
+            self._image_ready = False
+    
+    def _eval_script(self) -> str:
+        """Generate the evaluation script that runs inside Docker."""
+        return '''import json, sys, time
+
+def run_tests(agent_code, tasks):
+    results = []
+    env = {"__name__": "__main__"}
+    try:
+        exec(compile(agent_code, "<agent>", "exec"), env)
+    except Exception as e:
+        return [{"id": t["id"], "passed": False, "error": str(e), "elapsed_ms": 0} for t in tasks]
+    
+    for task in tasks:
+        t0 = time.time()
+        try:
+            # Set up the function/class stub
+            setup_env = dict(env)
+            exec(compile(task["setup"], "<setup>", "exec"), setup_env)
+            
+            # Copy agent methods into the test environment
+            for name, obj in list(env.items()):
+                if not name.startswith("_"):
+                    setup_env[name] = obj
+            
+            # Run the test
+            exec(compile(task["test"], "<test>", "exec"), setup_env)
+            elapsed = (time.time() - t0) * 1000
+            results.append({"id": task["id"], "passed": True, "error": "", "elapsed_ms": elapsed})
+        except Exception as e:
+            elapsed = (time.time() - t0) * 1000
+            results.append({"id": task["id"], "passed": False, "error": str(e), "elapsed_ms": elapsed})
+    
+    return results
+
+if __name__ == "__main__":
+    agent_code = sys.stdin.read()
+    tasks = json.loads(open("/eval/tasks.json").read())
+    results = run_tests(agent_code, tasks)
+    print(json.dumps(results))
+'''
+    
+    def evaluate(self, agent_code: str) -> Dict[str, Any]:
+        """Evaluate agent code in a Docker container.
+        
+        Returns:
+            Dict with pass_rate, results, latency_ms
+        """
+        import subprocess
+        
+        self._ensure_image()
+        
+        if not self._image_ready:
+            # Fallback to subprocess evaluation
+            return self._evaluate_subprocess(agent_code)
+        
+        # Write tasks to temp file
+        tasks_file = Path(__file__).parent.parent / "data" / "docker_eval" / "tasks.json"
+        tasks_file.write_text(json.dumps(self.CODING_TASKS))
+        
+        t0 = time.time()
+        try:
+            result = subprocess.run(
+                ["docker", "run", "--rm", "-i",
+                 "-v", f"{tasks_file}:/eval/tasks.json:ro",
+                 self.IMAGE_NAME, "python", "/eval/eval_runner.py"],
+                input=agent_code.encode(),
+                capture_output=True, timeout=self.TIMEOUT,
+            )
+            elapsed_ms = (time.time() - t0) * 1000
+            
+            output = result.stdout.decode().strip()
+            results = json.loads(output) if output else []
+            
+            passed = sum(1 for r in results if r.get("passed"))
+            total = len(results)
+            
+            return {
+                "pass_rate": passed / total if total > 0 else 0.0,
+                "passed": passed,
+                "total": total,
+                "results": results,
+                "latency_ms": elapsed_ms,
+                "method": "docker",
+            }
+        except Exception as e:
+            elapsed_ms = (time.time() - t0) * 1000
+            return {
+                "pass_rate": 0.0,
+                "passed": 0,
+                "total": len(self.CODING_TASKS),
+                "results": [{"id": t["id"], "passed": False, "error": str(e)} for t in self.CODING_TASKS],
+                "latency_ms": elapsed_ms,
+                "method": "docker_error",
+                "error": str(e),
+            }
+    
+    def _evaluate_subprocess(self, agent_code: str) -> Dict[str, Any]:
+        """Fallback: evaluate using subprocess (no Docker)."""
+        import subprocess
+        
+        script = self._eval_script()
+        tasks_json = json.dumps(self.CODING_TASKS)
+        
+        full_script = (
+            f"import json, sys, time\n"
+            f"agent_code = sys.stdin.read()\n"
+            f"tasks = {tasks_json!r}\n"
+            f"{script}"
+            f"\nif __name__ == '__main__':\n"
+            f"    results = run_tests(agent_code, tasks)\n"
+            f"    print(json.dumps(results))\n"
+        )
+        
+        t0 = time.time()
+        try:
+            result = subprocess.run(
+                [sys.executable, "-c", full_script],
+                input=agent_code.encode(),
+                capture_output=True, timeout=self.TIMEOUT,
+            )
+            elapsed_ms = (time.time() - t0) * 1000
+            
+            output = result.stdout.decode().strip()
+            results = json.loads(output) if output else []
+            
+            passed = sum(1 for r in results if r.get("passed"))
+            total = len(results)
+            
+            return {
+                "pass_rate": passed / total if total > 0 else 0.0,
+                "passed": passed,
+                "total": total,
+                "results": results,
+                "latency_ms": elapsed_ms,
+                "method": "subprocess",
+            }
+        except Exception as e:
+            elapsed_ms = (time.time() - t0) * 1000
+            return {
+                "pass_rate": 0.0,
+                "passed": 0,
+                "total": len(self.CODING_TASKS),
+                "results": [{"id": t["id"], "passed": False, "error": str(e)} for t in self.CODING_TASKS],
+                "latency_ms": elapsed_ms,
+                "method": "subprocess_error",
+                "error": str(e),
+            }
+
+
 # Import random at module level for sample task generation
 import random

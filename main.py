@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).parent / "src"))
 from tensor_backend import TensorBackend
 from agent import SelfReferentialAgent
 from archive import ArchiveManager
-from evaluator import Evaluator
+from evaluator import Evaluator, DockerEvaluator
 from neurotransmitters import AutonomousBehavioralLoop
 from wavefunction import WavefunctionEngine
 
@@ -57,6 +57,14 @@ def run_evolution_loop(
     
     print("[3/5] Initializing evaluator...")
     evaluator = Evaluator(tensor_backend, config.get("evaluator", {}))
+    
+    # Docker evaluator for real isolation (optional)
+    docker_evaluator = None
+    if config.get("use_docker"):
+        print("  Docker evaluation: ENABLED")
+        docker_evaluator = DockerEvaluator()
+    else:
+        print("  Docker evaluation: DISABLED (use --use-docker to enable)")
     
     # Initialize the wavefunction engine for UFIE evolution on T⁹
     wf_engine = WavefunctionEngine(dimension=9, dt=0.01)
@@ -148,14 +156,26 @@ def run_evolution_loop(
             # Evaluate on benchmark tasks
             print("\n  Evaluating on benchmark...")
             
-            # Run evaluation
-            summary = evaluator.run_batch(
-                agent_code=agent.source_code,
-                tasks=tasks,
-                dataset_name="swe_bench",
-            )
-            
-            fitness = summary.pass_rate
+            # Run evaluation (Docker or subprocess)
+            if docker_evaluator is not None:
+                docker_result = docker_evaluator.evaluate(agent.source_code)
+                fitness = docker_result.get("pass_rate", 0.0)
+                print(f"  Docker eval: {docker_result.get('passed', 0)}/{docker_result.get('total', 0)} "
+                      f"({fitness:.1%}) in {docker_result.get('latency_ms', 0):.0f}ms")
+                
+                # Also run capability tasks for mutation selection
+                summary = evaluator.run_batch(
+                    agent_code=agent.source_code,
+                    tasks=tasks,
+                    dataset_name="swe_bench",
+                )
+            else:
+                summary = evaluator.run_batch(
+                    agent_code=agent.source_code,
+                    tasks=tasks,
+                    dataset_name="swe_bench",
+                )
+                fitness = summary.pass_rate
             novelty = archive_manager.compute_novelty(agent.source_code)
             
             # Track failed tasks for next generation's mutation selection
@@ -346,6 +366,12 @@ def main():
         default=False,
         help="Disable Autonomous Behavioral Loop (dopamine/serotonin/ATP/boredom)",
     )
+    parser.add_argument(
+        "--use-docker",
+        action="store_true",
+        default=False,
+        help="Use Docker for evaluation (real isolation, more realistic tests)",
+    )
     
     args = parser.parse_args()
     
@@ -354,6 +380,7 @@ def main():
         "parents_per_generation": args.parents,
         "benchmark_tasks": args.benchmark_tasks,
         "selection_method": args.selection_method,
+        "use_docker": args.use_docker,
         "backend": {
             "backend": args.backend,
             "model_path": args.model_path,

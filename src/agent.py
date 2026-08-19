@@ -176,11 +176,13 @@ class DarwinGödelAgent:
 
     def _benchmark_guided_select(self, old_code: str,
                                   task_ids: List[str],
-                                  failed_tasks: Optional[List[str]] = None) -> Tuple[int, str, str]:
-        """Select mutation based on which benchmark tasks the agent failed.
+                                  failed_tasks: Optional[List[str]] = None,
+                                  exploration_rate: float = 0.0) -> Tuple[int, str, str]:
+        """Select mutation based on benchmark feedback + exploration.
 
-        Maps task IDs to the method they test, then prefers mutations
-        that add the missing method.  Falls back to round-robin.
+        With probability ``exploration_rate``, picks a random mutation
+        to explore new combinations.  Otherwise exploits by filling
+        gaps identified from failed tasks.
 
         Returns:
             (pool_index, method_name, mutation_snippet)
@@ -198,21 +200,49 @@ class DarwinGödelAgent:
             "cap_detect_anomaly": "detect_anomaly",
         }
 
+        pool = self._get_mutation_pool()
+
+        # Track which mutations have been tried and their outcomes
+        if not hasattr(self, '_mutation_history'):
+            self._mutation_history = {}
+
+        # --- Explore: random mutation ---
+        if _rng.random() < exploration_rate:
+            # Prefer combo mutations for exploration (they produce more novel code)
+            combo_start = 8  # combos start after 8 base mutations
+            combos = pool[combo_start:]
+            if combos:
+                idx = _rng.randint(0, len(combos) - 1)
+                return combo_start + idx, combos[idx][0], combos[idx][1]
+            idx = _rng.randint(0, len(pool) - 1)
+            return idx, pool[idx][0], pool[idx][1]
+
+        # --- Exploit: fill gaps from failed tasks ---
         needed = set()
         for tid in (failed_tasks or task_ids):
             method = TASK_METHOD_MAP.get(tid)
             if method and method + "(" not in old_code:
                 needed.add(method)
 
-        pool = self._get_mutation_pool()
-
         if needed:
             for i, (name, snippet) in enumerate(pool):
                 if any(m in name for m in needed):
+                    # Track that we're trying this mutation
+                    self._mutation_history[name] = self._mutation_history.get(name, 0) + 1
                     return i, name, snippet
 
-        idx = _rng.randint(0, len(pool) - 1)
-        return idx, pool[idx][0], pool[idx][1]
+        # --- Fallback: pick least-tried mutation ---
+        if self._mutation_history:
+            counts = [(name, self._mutation_history.get(name, 0)) for name, _ in pool]
+            min_count = min(c for _, c in counts)
+            least_tried = [i for i, (_, c) in enumerate(counts) if c == min_count]
+            idx = _rng.choice(least_tried)
+        else:
+            idx = _rng.randint(0, len(pool) - 1)
+
+        name, snippet = pool[idx]
+        self._mutation_history[name] = self._mutation_history.get(name, 0) + 1
+        return idx, name, snippet
 
     def _apply_mutation(self, old_code: str, mutation: str) -> Optional[str]:
         """Insert a mutation snippet into the class at the right insertion point."""
@@ -237,6 +267,9 @@ class DarwinGödelAgent:
         if the agent failed a task that requires method X, it adds X.
         Falls back to round-robin if no failed tasks are available.
 
+        Exploration rate is derived from ABL boredom: high boredom
+        (low novelty) increases exploration probability.
+
         Args:
             prompt_template: Template name for the evolution prompt
             task_ids: Task IDs for context
@@ -249,9 +282,17 @@ class DarwinGödelAgent:
         task_ids = task_ids or []
         failed_tasks = failed_tasks or getattr(self, '_last_failed_tasks', [])
 
+        # Compute exploration rate from ABL boredom
+        exploration_rate = 0.15  # default baseline
+        if self._abl is not None:
+            boredom = getattr(self._abl._neurostate, 'boredom', 0.0)
+            # Boredom 0 → 5% explore, boredom 1 → 50% explore
+            exploration_rate = 0.05 + 0.45 * boredom
+
         try:
             mut_idx, mut_name, mutation = self._benchmark_guided_select(
-                old_code, task_ids, failed_tasks
+                old_code, task_ids, failed_tasks,
+                exploration_rate=exploration_rate,
             )
             new_code = self._apply_mutation(old_code, mutation)
 
