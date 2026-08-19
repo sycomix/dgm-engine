@@ -118,12 +118,16 @@ class ArchiveManager:
     sliding window eviction to maintain a diverse and manageable archive.
     """
     
-    MAX_ARCHIVE_SIZE = 1000  # Maximum number of agents to retain
-    SLIDING_WINDOW_SIZE = 100  # Recent agents that are always preserved
+    DEFAULT_MAX_SIZE = 200
+    DEFAULT_WINDOW_SIZE = 20
     
-    def __init__(self, archive_dir: str = None, pq_signing: bool = True):
+    def __init__(self, archive_dir: str = None, pq_signing: bool = True,
+                 max_size: int = None, window_size: int = None):
         self.archive_dir = Path(archive_dir) if archive_dir else Path("data/archive")
         self.archive_dir.mkdir(parents=True, exist_ok=True)
+        
+        self._max_size = max_size or self.DEFAULT_MAX_SIZE
+        self._window_size = window_size or self.DEFAULT_WINDOW_SIZE
         
         self._agents: Dict[str, AgentRecord] = {}
         self._novelty_calc = NoveltyCalculator()
@@ -158,6 +162,9 @@ class ArchiveManager:
                 self._agents = {}
         else:
             print("Starting with empty archive")
+        
+        # Prune on load in case archive was over limit before
+        self._evict_if_needed()
     
     def _save_archive(self):
         """Persist archive to disk."""
@@ -439,13 +446,11 @@ class ArchiveManager:
     def _evict_if_needed(self):
         """Remove agents if archive exceeds size limit.
         
-        When the Hilbert memory mapper is available and agents have been
-        indexed, uses locality-aware eviction: agents furthest from their
-        nearest neighbor in Hilbert space are evicted first (outliers that
-        contribute least to exploration diversity).  Falls back to fitness-
-        based eviction when Hilbert indices are unavailable.
+        Protects the most recent ``_window_size`` agents (sliding window).
+        Evicts from the rest using Hilbert locality (most isolated first)
+        or fitness-based fallback.
         """
-        if len(self._agents) <= self.MAX_ARCHIVE_SIZE:
+        if len(self._agents) <= self._max_size:
             return
         
         # Keep the sliding window (most recent agents)
@@ -456,7 +461,7 @@ class ArchiveManager:
         )
         
         protected_ids = set()
-        for agent in sorted_agents[:self.SLIDING_WINDOW_SIZE]:
+        for agent in sorted_agents[:self._window_size]:
             protected_ids.add(agent.id)
         
         candidates = [a for a in sorted_agents if a.id not in protected_ids]
@@ -494,12 +499,40 @@ class ArchiveManager:
         
         # Evict until we're at capacity
         evict_idx = 0
-        while len(self._agents) > self.MAX_ARCHIVE_SIZE and evict_idx < len(nn_distances):
+        while len(self._agents) > self._max_size and evict_idx < len(nn_distances):
             victim_id = nn_distances[evict_idx][0]
             evict_idx += 1
             if victim_id in self._agents:
                 del self._agents[victim_id]
                 self._agent_hilbert_indices.pop(victim_id, None)
+    
+    def prune(self) -> int:
+        """Explicitly prune the archive to fit within size limits.
+        
+        Returns the number of agents removed.
+        """
+        before = len(self._agents)
+        self._evict_if_needed()
+        self._save_archive()
+        return before - len(self._agents)
+    
+    def stats(self) -> Dict[str, Any]:
+        """Return archive health statistics."""
+        agents = list(self._agents.values())
+        if not agents:
+            return {"total": 0, "max_size": self._max_size, "window_size": self._window_size}
+        
+        scores = [a.benchmark_score for a in agents]
+        return {
+            "total": len(agents),
+            "max_size": self._max_size,
+            "window_size": self._window_size,
+            "utilization": len(agents) / self._max_size,
+            "avg_fitness": sum(scores) / len(scores),
+            "max_fitness": max(scores),
+            "min_fitness": min(scores),
+            "version_counter": self._version_counter,
+        }
     
     def _tournament_selection(
         self,

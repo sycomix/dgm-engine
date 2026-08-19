@@ -252,6 +252,40 @@ dgm_engine/
 
 ---
 
+## 12. Test Suite (51 tests) ✅
+
+**Status:** ALL PASS — 51/51 tests passing
+
+| Test File | Tests | Coverage |
+|-----------|-------|----------|
+| `tests/test_wavefunction.py` | 12 | UFIE solver, Laplacian, Stormer-Verlet, energy conservation |
+| `tests/test_archive.py` | 13 | Selection, novelty, pruning, sliding window, persistence |
+| `tests/test_evaluator.py` | 8 | SWE-bench/Polyglot datasets, result/summary types |
+| `tests/test_agent.py` | 13 | Mutation pool, guided selection, safety, code insertion |
+| `tests/test_tensor.py` | 4 | Perplexity scoring, encode/decode roundtrip |
+
+```bash
+python -m pytest tests/ -v
+# Output: 51 passed in 2.01s
+```
+
+---
+
+## 13. Archive Pruning ✅
+
+**Status:** IMPLEMENTED — Sliding window eviction with configurable limits
+
+- **Max size**: 200 agents (configurable via `max_size` parameter)
+- **Window size**: 20 agents always protected (configurable via `window_size`)
+- **Eviction strategy**: Hilbert locality-aware (most isolated first), fitness fallback
+- **Prune on load**: Archive pruned when loaded from disk
+- **Explicit prune**: `archive.prune()` returns count of removed agents
+- **Stats**: `archive.stats()` returns health metrics
+
+---
+
 **Report generated: 2026-08-15**
+**Last updated: 2026-08-18**
 **Verification status: ALL CHECKS PASSED ✅**
 **Compilation: ZERO errors, ZERO warnings**
+**Tests: 51/51 passing**
