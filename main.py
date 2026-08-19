@@ -248,8 +248,10 @@ def run_evolution_loop(
                 # falls, more exploitation.
                 wf_novelty = 1.0 - energy_info.get("coherence", 0.0) if energy_info else novelty
                 abl.on_novelty(wf_novelty)
-                # Approximate token cost from inference latency (rough proxy)
-                abl.on_inference(int(summary.avg_latency_ms))
+                # Estimate token cost from code length (rough proxy)
+                # ~4 chars per token for code
+                estimated_tokens = len(agent.source_code) // 4
+                abl.on_inference(estimated_tokens)
             
             print(f"  Pass rate: {summary.pass_rate:.4f}")
             print(f"  Novelty: {novelty:.4f}")

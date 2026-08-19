@@ -114,8 +114,8 @@ class ATPMetabolism:
     """
     
     MAX_ATP = 1000.0
-    REGEN_RATE = 5.0       # ATP per tick
-    COST_PER_TOKEN = 0.01  # ATP cost per token processed
+    REGEN_RATE = 1.0        # ATP per tick (slow regen)
+    COST_PER_TOKEN = 0.1    # ATP cost per token processed
     
     def __init__(self, initial_atp: float = MAX_ATP):
         self.atp = max(0.0, min(self.MAX_ATP, initial_atp))
@@ -213,18 +213,17 @@ class AutonomousBehavioralLoop:
         )
         self._neurostate = Neurostate()
         
-    def on_reward(self, reward: float, expected: float) -> Dict[str, float]:
+    def on_reward(self, reward: float, expected: float = 0.0) -> Dict[str, float]:
         """Process a benchmark reward and update all modulators.
         
         Args:
             reward: Actual reward received (pass rate 0-1).
-            expected: Expected reward / baseline prediction.
+            expected: Expected reward / baseline prediction (used for dopamine rPE).
             
         Returns:
             Dict with keys: temperature_mult, lr_mult, stability, atp_fraction, dopamine, boredom
         """
         # Dopamine from reward prediction error
-        rpe = reward - expected if expected > 0 else 0.0
         dopamine, lr_factor = self.dopamine_mod.update(reward)
         
         # Serotonin from outcome variance
@@ -233,26 +232,31 @@ class AutonomousBehavioralLoop:
         # ATP fraction remaining
         atp_fraction = self.atp.atp / ATPMetabolism.MAX_ATP
         
-        # Boredom from novelty trend (updated separately via on_novelty)
-        boredom_frac = 1.0 - min(1.0, max(0.0, 
-            sum(self.boredom._novelty_history[-5:]) / max(len(self.boredom._novelty_history), 1)))
+        # Use the boredom module's update for consistency
+        # Feed current reward as a proxy for novelty (low reward = low novelty)
+        boredom, boredom_mult = self.boredom.update(reward)
         
         # Combine into unified multipliers
-        temperature_mult = atp_fraction * (1.0 + boredom_frac)  # low ATP → higher temp
-        lr_multiplier = lr_factor * stab_factor * (0.5 + dopamine)  # rPE-driven
+        # ATP: low budget → higher temperature (explore with caution)
+        # Boredom: high boredom → higher temperature (seek novelty)
+        atp_temp_mult = self.atp.compute_multiplier()  # 0.5 (full) to 2.0 (empty)
+        temperature_mult = atp_temp_mult * boredom_mult
+        
+        # LR: dopamine rPE × stability × boredom
+        lr_multiplier = lr_factor * stab_factor * boredom_mult
         
         self._neurostate.dopamine = dopamine
         self._neurostate.serotonin = serotonin
         self._neurostate.atp = atp_fraction
-        self._neurostate.boredom = boredom_frac
+        self._neurostate.boredom = boredom
         
         return {
-            "temperature_mult": max(0.1, temperature_mult),
-            "lr_multiplier": max(0.05, lr_multiplier),
+            "temperature_mult": max(0.1, min(2.0, temperature_mult)),
+            "lr_multiplier": max(0.05, min(3.0, lr_multiplier)),
             "stability": serotonin,
             "atp_fraction": atp_fraction,
             "dopamine": dopamine,
-            "boredom": boredom_frac,
+            "boredom": boredom,
         }
     
     def on_novelty(self, novelty_score: float) -> Dict[str, float]:
@@ -266,6 +270,9 @@ class AutonomousBehavioralLoop:
         """
         boredom, exp_mult = self.boredom.update(novelty_score)
         self._neurostate.boredom = boredom
+        
+        # Also regenerate ATP on each tick
+        self.atp.regenerate()
         
         return {
             "boredom": boredom,
