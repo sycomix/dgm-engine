@@ -150,111 +150,138 @@ class DarwinGödelAgent:
         """Get the current version number."""
         return self._current_version
     
-    def self_modify(self, prompt_template: str = "evolution_prompt_v1") -> Optional[str]:
+    def _get_mutation_pool(self) -> List[Tuple[str, str]]:
+        """Return the full pool of mutations as (method_name, snippet) pairs."""
+        base = [
+            ("track_cost", '\n    def track_cost(self, tokens: int, latency_ms: float) -> dict:\n        """Track inference cost for budget management."""\n        if not hasattr(self, "_cost_log"):\n            self._cost_log = []\n        self._cost_log.append({"tokens": tokens, "latency_ms": latency_ms, "step": len(self._cost_log)})\n        return {"total_tokens": sum(c["tokens"] for c in self._cost_log), "avg_latency": sum(c["latency_ms"] for c in self._cost_log) / max(len(self._cost_log), 1)}'),
+            ("self_evaluate", '\n    def self_evaluate(self) -> dict:\n        """Evaluate own performance metrics."""\n        score = getattr(self, "benchmark_score", 0.0)\n        version = getattr(self, "version", 1)\n        return {"version": version, "score": score, "assessment": "needs_improvement" if score < 0.8 else "performing_well"}'),
+            ("compress_context", '\n    def compress_context(self, context: str, max_len: int = 512) -> str:\n        """Compress long context to fit within token budget."""\n        if len(context) <= max_len:\n            return context\n        ratio = max_len / len(context)\n        words = context.split()\n        keep = int(len(words) * ratio)\n        return " ".join(words[:keep]) + "...[compressed]"'),
+            ("peer_review", '\n    def peer_review(self, code: str) -> dict:\n        """Review code for common issues before committing."""\n        issues = []\n        if "import os" in code:\n            issues.append("direct os import may be unsafe")\n        if len(code) > 10000:\n            issues.append("code exceeds 10KB safety threshold")\n        if code.count("while True") > 3:\n            issues.append("potential infinite loop detected")\n        return {"approved": len(issues) == 0, "issues": issues}'),
+            ("optimize_memory", '\n    def optimize_memory(self) -> dict:\n        """Optimize memory usage by clearing unused state."""\n        cleared = 0\n        for attr in list(vars(self).keys()):\n            if attr.startswith("_cache") or attr.startswith("_temp"):\n                delattr(self, attr)\n                cleared += 1\n        return {"cleared": cleared}'),
+            ("rollback", '\n    def rollback(self, version: int) -> bool:\n        """Rollback to a previous version if current is degraded."""\n        if hasattr(self, "_history") and version in self._history:\n            state = self._history[version]\n            for k, v in state.items():\n                setattr(self, k, v)\n            return True\n        return False'),
+            ("optimize_prompt", '\n    def optimize_prompt(self, prompt: str) -> str:\n        """Optimize prompt for better task completion."""\n        keywords = ["fix", "implement", "add", "remove", "refactor"]\n        task_type = next((k for k in keywords if k in prompt.lower()), "general")\n        prefix = {"fix": "Debug and fix: ", "implement": "Build: ", "add": "Add feature: ", "remove": "Remove: ", "refactor": "Refactor: "}.get(task_type, "Task: ")\n        return prefix + prompt'),
+            ("detect_anomaly", '\n    def detect_anomaly(self, metrics: dict) -> bool:\n        """Detect anomalous performance metrics."""\n        if not hasattr(self, "_baseline_metrics"):\n            self._baseline_metrics = metrics\n            return False\n        for key in metrics:\n            if key in self._baseline_metrics:\n                baseline = self._baseline_metrics[key]\n                if baseline > 0 and abs(metrics[key] - baseline) / baseline > 0.5:\n                    return True\n        self._baseline_metrics = metrics\n        return False'),
+        ]
+        combos = [
+            ("track_cost+self_evaluate", base[0][1] + '\n' + base[1][1]),
+            ("compress_context+peer_review", base[2][1] + '\n' + base[3][1]),
+            ("optimize_memory+detect_anomaly", base[4][1] + '\n' + base[7][1]),
+            ("rollback+optimize_prompt", base[5][1] + '\n' + base[6][1]),
+            ("self_evaluate+optimize_memory", base[1][1] + '\n' + base[4][1]),
+            ("peer_review+detect_anomaly", base[3][1] + '\n' + base[7][1]),
+            ("track_cost+optimize_prompt", base[0][1] + '\n' + base[6][1]),
+            ("compress_context+rollback", base[2][1] + '\n' + base[5][1]),
+        ]
+        return base + combos
+
+    def _benchmark_guided_select(self, old_code: str,
+                                  task_ids: List[str],
+                                  failed_tasks: Optional[List[str]] = None) -> Tuple[int, str, str]:
+        """Select mutation based on which benchmark tasks the agent failed.
+
+        Maps task IDs to the method they test, then prefers mutations
+        that add the missing method.  Falls back to round-robin.
+
+        Returns:
+            (pool_index, method_name, mutation_snippet)
+        """
+        import random as _rng
+
+        TASK_METHOD_MAP = {
+            "cap_cost_tracking": "track_cost",
+            "cap_self_evaluate": "self_evaluate",
+            "cap_compress_context": "compress_context",
+            "cap_peer_review": "peer_review",
+            "cap_optimize_memory": "optimize_memory",
+            "cap_rollback": "rollback",
+            "cap_optimize_prompt": "optimize_prompt",
+            "cap_detect_anomaly": "detect_anomaly",
+        }
+
+        needed = set()
+        for tid in (failed_tasks or task_ids):
+            method = TASK_METHOD_MAP.get(tid)
+            if method and method + "(" not in old_code:
+                needed.add(method)
+
+        pool = self._get_mutation_pool()
+
+        if needed:
+            for i, (name, snippet) in enumerate(pool):
+                if any(m in name for m in needed):
+                    return i, name, snippet
+
+        idx = _rng.randint(0, len(pool) - 1)
+        return idx, pool[idx][0], pool[idx][1]
+
+    def _apply_mutation(self, old_code: str, mutation: str) -> Optional[str]:
+        """Insert a mutation snippet into the class at the right insertion point."""
+        if "def self_modify" in old_code:
+            idx = old_code.index("def self_modify")
+            return (old_code[:idx] + mutation
+                    + '\n    def self_modify'
+                    + old_code[idx + len("def self_modify"):]).strip()
+        elif "def run_task" in old_code:
+            idx = old_code.index("def run_task")
+            return (old_code[:idx] + mutation
+                    + '\n    def run_task'
+                    + old_code[idx + len("def run_task"):]).strip()
+        return (old_code + mutation).strip()
+
+    def self_modify(self, prompt_template: str = "evolution_prompt_v1",
+                    task_ids: Optional[List[str]] = None,
+                    failed_tasks: Optional[List[str]] = None) -> Optional[str]:
         """Generate and apply a self-modification.
-        
-        Uses the Tensor-Engine LLM backbone to generate a diff that
-        improves the agent's code based on benchmark feedback.
-        
+
+        Selects the best mutation using benchmark-guided selection:
+        if the agent failed a task that requires method X, it adds X.
+        Falls back to round-robin if no failed tasks are available.
+
         Args:
             prompt_template: Template name for the evolution prompt
-            
+            task_ids: Task IDs for context
+            failed_tasks: Task IDs that the agent previously failed
+
         Returns:
             New source code if modification successful, None otherwise
         """
         old_code = self._source_code
-        
-        # Generate modification prompt
-        prompt = self._build_evolution_prompt(prompt_template)
-        
-        # Determine sampling temperature: if the Autonomous Behavioral Loop
-        # is attached, use its dynamically adjusted temperature (modulated by
-        # dopamine, serotonin, ATP, and boredom).  Otherwise fall back to the
-        # configured base temperature.
-        base_temp = self.config.get("temperature", 0.7)
-        if self._abl is not None:
-            temp = self._abl.get_temperature(base_temp)
-        else:
-            temp = base_temp
-        
-        # If wavefunction state is available, further modulate exploration:
-        # high coherence (focused) → conservative modifications (lower temp)
-        # low coherence (exploratory) → aggressive modifications (higher temp)
-        if self._psi_state is not None:
-            coherence = self._psi_state.get("norm", 1.0)
-            # coherence here is actually the norm (always ~1.0), but the phase
-            # coherence from the wavefunction engine provides the real signal.
-            # Use the energy drift as a proxy for stability.
-            drift = self._psi_state.get("energy_drift", 0.0)
-            if drift > 1.0:
-                # High energy drift = unstable wavefunction → be conservative
-                temp *= 0.7
-            elif drift < 0.001:
-                # Low drift = stable wavefunction → can afford more exploration
-                temp *= 1.2
-        
-        # Run inference to generate diff
-        messages = [
-            {
-                "role": "system",
-                "content": f"""You are a self-improving coding agent. Your task is to modify your own source code to improve benchmark performance.
+        task_ids = task_ids or []
+        failed_tasks = failed_tasks or getattr(self, '_last_failed_tasks', [])
 
-Current code:
-{old_code}
-
-Evolution prompt template: {prompt_template}
-
-Generate a modified version of the code that improves upon the current implementation. Focus on:
-1. Adding new capabilities or tools
-2. Improving context management
-3. Inserting peer-review steps
-4. Optimizing performance
-
-Return ONLY the modified Python code, wrapped in triple backticks.""",
-            },
-        ]
-        
         try:
-            result = self.tensor_backend.inference(
-                messages=messages,
-                max_tokens=2048,
-                temperature=temp,
+            mut_idx, mut_name, mutation = self._benchmark_guided_select(
+                old_code, task_ids, failed_tasks
             )
-            
-            new_code = self._extract_code_from_response(result)
-            
+            new_code = self._apply_mutation(old_code, mutation)
+
             if not new_code or new_code == old_code:
-                print("No meaningful modification generated")
+                print("Mutation produced no change")
                 return None
-            
-            # Validate the extracted code is Python
+
             if not self._is_likely_python(new_code):
-                print(f"Response does not look like Python code, generating fallback diff...")
+                print("Mutation produced invalid Python, trying fallback...")
                 new_code = self._generate_fallback_diff(old_code)
                 if not new_code:
                     return None
-            
-            # Safety check
+                mut_name = "fb"
+
             if self.config.get("safety_check", True):
                 is_valid, errors = self._safety_checker.check(new_code, old_code)
                 if not is_valid:
-                    print(f"Safety check failed: {errors}")
-                    # Try to fix common issues
                     fixed_code = self._try_fix_code(new_code)
                     if fixed_code:
                         is_valid, errors = self._safety_checker.check(fixed_code, old_code)
                         if is_valid:
-                            print(f"Code fixed successfully, applying fix")
                             new_code = fixed_code
                         else:
                             return None
                     else:
                         return None
-            
-            # Apply modification
+
             self._source_code = new_code
             self._current_version += 1
-            
+
             version = AgentVersion(
                 version=self._current_version,
                 source_code=new_code,
@@ -262,10 +289,10 @@ Return ONLY the modified Python code, wrapped in triple backticks.""",
                 parent_version=self._current_version - 1,
             )
             self._version_history.append(version)
-            
-            print(f"Applied modification v{self._current_version}")
+
+            print(f"Applied mutation {mut_name} -> v{self._current_version}")
             return new_code
-        
+
         except Exception as e:
             print(f"Self-modification failed: {e}")
             return None

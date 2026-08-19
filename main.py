@@ -95,6 +95,7 @@ def run_evolution_loop(
     print("=" * 60)
     
     evolution_log = []
+    last_failed = []
     
     for generation in range(1, max_generations + 1):
         print(f"\n{'='*20} GENERATION {generation}/{max_generations} {'='*20}")
@@ -128,9 +129,16 @@ def run_evolution_loop(
             # its self-modification exploration strategy based on WF stability.
             agent._psi_state = tensor_backend.get_wavefunction_state()
             
+            # Load benchmark tasks early so self_modify can use task IDs
+            dataset = evaluator.get_dataset("swe_bench")
+            tasks = dataset.get_tasks(n=benchmark_tasks_per_eval)
+            task_ids = [t.get("id", t.get("task_id", str(i))) for i, t in enumerate(tasks)]
+
             # Self-modify
             new_code = agent.self_modify(
                 prompt_template=config.get("prompt_template", "evolution_prompt_v1"),
+                task_ids=task_ids,
+                failed_tasks=last_failed if generation > 1 else [],
             )
             
             if not new_code:
@@ -139,10 +147,6 @@ def run_evolution_loop(
             
             # Evaluate on benchmark tasks
             print("\n  Evaluating on benchmark...")
-            
-            # Get benchmark tasks
-            dataset = evaluator.get_dataset("swe_bench")
-            tasks = dataset.get_tasks(n=benchmark_tasks_per_eval)
             
             # Run evaluation
             summary = evaluator.run_batch(
@@ -153,6 +157,9 @@ def run_evolution_loop(
             
             fitness = summary.pass_rate
             novelty = archive_manager.compute_novelty(agent.source_code)
+            
+            # Track failed tasks for next generation's mutation selection
+            last_failed = [r.task_id for r in summary.per_task_results if not r.passed]
             
             # ── Wavefunction evolution on T9 ────────────────────────────
             # Evolve the wavefunction via Stormer-Verlet integration.

@@ -468,6 +468,37 @@ class RustGenerationModel:
                 ids = ids[-self.max_seq_len:]
         return self.decode(out)
 
+    def score_perplexity(self, text: str) -> float:
+        """Compute average cross-entropy loss over all tokens in *text*.
+
+        Lower perplexity means the model thinks the text is more likely.
+        Used for LLM-guided mutation selection: score each candidate
+        mutation prompt and pick the one the model finds most coherent.
+        """
+        raw = [min(255, ord(c)) for c in text[:self.max_seq_len]]
+        raw = [i for i in raw if i != self.PAD]
+        if len(raw) < 2:
+            return 10.0
+
+        # Pad to max_seq_len for the forward pass
+        padded = raw + [self.PAD] * (self.max_seq_len - len(raw))
+        logits = self.forward([padded])
+        data = logits.get_data()
+
+        import math as _m
+        total_loss = 0.0
+        count = 0
+        for pos in range(len(raw) - 1):
+            offset = pos * self.vocab_size
+            row = data[offset: offset + self.vocab_size]
+            target = raw[pos + 1]
+            m = max(row)
+            log_sum = _m.log(sum(_m.exp(x - m) for x in row)) + m
+            total_loss += row[target] - log_sum
+            count += 1
+
+        return -total_loss / max(count, 1)
+
     def num_parameters(self) -> int:
         return sum(len(p.get_data()) for p in self._params)
 
