@@ -286,32 +286,51 @@ class ArchiveManager:
             selected = self._tournament_selection(agents, n, key=lambda a: a.novelty_metric)
         
         else:  # open-ended (default)
-            # Combined fitness + novelty selection
+            # Combined fitness + novelty selection with softmax sampling
+            import random as _random
+
             max_fitness = max((a.benchmark_score for a in agents), default=1.0) or 1.0
             max_novelty = max((a.novelty_metric for a in agents), default=1.0) or 1.0
-            
-            # Normalize and combine scores
+
+            # Adaptive weights: when fitness is differentiated, weight it more
+            fitness_range = max_fitness - min(a.benchmark_score for a in agents)
+            adaptive_fitness_w = 0.6 + 0.3 * min(fitness_range, 1.0)
+            adaptive_novelty_w = 1.0 - adaptive_fitness_w
+
+            # Compute softmax logits from combined score
             scored_agents = []
             for agent in agents:
                 norm_fitness = agent.benchmark_score / max_fitness if max_fitness > 0 else 0
                 norm_novelty = agent.novelty_metric / max_novelty if max_novelty > 0 else 0
-                
-                combined = fitness_weight * norm_fitness + novelty_weight * norm_novelty
+                combined = adaptive_fitness_w * norm_fitness + adaptive_novelty_w * norm_novelty
                 scored_agents.append((agent, combined))
-            
-            # Sort by combined score and select top candidates
-            scored_agents.sort(key=lambda x: x[1], reverse=True)
-            
-            # Select from top tier with diversity bonus
+
+            # Softmax sampling — probability proportional to score
+            logits = [s for _, s in scored_agents]
+            max_logit = max(logits) if logits else 0
+            exp_logits = [_random.expovariate(1.0 / max(max(l - max_logit + 10, 0.01), 0.01))
+                          for l in logits]
+            total_exp = sum(exp_logits) or 1.0
+            probs = [e / total_exp for e in exp_logits]
+
             selected = []
-            top_candidates = scored_agents[:min(len(scored_agents), n * 3)]
-            
-            for agent, _ in top_candidates:
-                if len(selected) >= n:
+            available = list(scored_agents)
+            for _ in range(min(n, len(available))):
+                if not available:
                     break
-                # Add some randomness to promote exploration
-                if self._should_select_exploratory(agent, selected):
-                    selected.append(agent)
+                # Weighted random selection without replacement
+                p_vals = [p for _, p in available]
+                total_p = sum(p_vals) or 1.0
+                r = _random.random() * total_p
+                cumulative = 0.0
+                pick_idx = len(available) - 1
+                for idx, (_, p) in enumerate(available):
+                    cumulative += p
+                    if cumulative >= r:
+                        pick_idx = idx
+                        break
+                agent, _ = available.pop(pick_idx)
+                selected.append(agent)
         
         return selected[:n]
     

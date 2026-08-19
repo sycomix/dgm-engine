@@ -370,7 +370,7 @@ Return ONLY the modified Python code, wrapped in triple backticks.""",
     
     def _generate_fallback_diff(self, old_code: str) -> Optional[str]:
         """Generate a diverse fallback diff when inference fails.
-        
+
         Uses a pool of different mutations applied round-robin based on
         the current version number, ensuring each generation produces
         genuinely different code (increasing archive novelty).
@@ -380,9 +380,9 @@ Return ONLY the modified Python code, wrapped in triple backticks.""",
             self._fallback_counter = 0
         self._fallback_counter += 1
         version = self._fallback_counter
-        
-        # Pool of mutation strategies -- each produces different code
-        mutations = [
+
+        # Pool of base mutations -- each produces different code
+        base_mutations = [
             # 0: Add a cost-tracking method
             '\n    def track_cost(self, tokens: int, latency_ms: float) -> dict:\n        """Track inference cost for budget management."""\n        if not hasattr(self, "_cost_log"):\n            self._cost_log = []\n        self._cost_log.append({"tokens": tokens, "latency_ms": latency_ms, "step": len(self._cost_log)})\n        return {"total_tokens": sum(c["tokens"] for c in self._cost_log), "avg_latency": sum(c["latency_ms"] for c in self._cost_log) / max(len(self._cost_log), 1)}',
             # 1: Add a self-evaluation method
@@ -400,12 +400,46 @@ Return ONLY the modified Python code, wrapped in triple backticks.""",
             # 7: Add an anomaly detection method
             '\n    def detect_anomaly(self, metrics: dict) -> bool:\n        """Detect anomalous performance metrics."""\n        if not hasattr(self, "_baseline_metrics"):\n            self._baseline_metrics = metrics\n            return False\n        for key in metrics:\n            if key in self._baseline_metrics:\n                baseline = self._baseline_metrics[key]\n                if baseline > 0 and abs(metrics[key] - baseline) / baseline > 0.5:\n                    return True\n        self._baseline_metrics = metrics\n        return False',
         ]
-        
-        # Select mutation based on version (round-robin with some randomness)
-        random.seed(version)  # Deterministic per version
-        mutation_idx = version % len(mutations)
-        new_method = mutations[mutation_idx]
-        
+
+        # Combo mutations: combine two base mutations in one
+        combo_mutations = [
+            base_mutations[0] + '\n' + base_mutations[1],  # cost + self_evaluate
+            base_mutations[2] + '\n' + base_mutations[3],  # compress + peer_review
+            base_mutations[4] + '\n' + base_mutations[7],  # memory + anomaly
+            base_mutations[5] + '\n' + base_mutations[6],  # rollback + optimize_prompt
+            base_mutations[1] + '\n' + base_mutations[4],  # self_evaluate + memory
+            base_mutations[3] + '\n' + base_mutations[7],  # peer_review + anomaly
+            base_mutations[0] + '\n' + base_mutations[6],  # cost + optimize_prompt
+            base_mutations[2] + '\n' + base_mutations[5],  # compress + rollback
+        ]
+
+        # Parameterized variants: base methods with different thresholds
+        rng = random.Random(version)
+        thresholds = [0.3, 0.5, 0.7, 0.9, 1000, 5000, 20000, 128]
+        param_variants = [
+            # Tighter self-evaluate threshold
+            f'\n    def self_evaluate(self) -> dict:\n        """Evaluate own performance metrics."""\n        score = getattr(self, "benchmark_score", 0.0)\n        version = getattr(self, "version", 1)\n        threshold = {rng.choice(thresholds):.1f}\n        return {{"version": version, "score": score, "assessment": "needs_improvement" if score < threshold else "performing_well"}}',
+            # Wider context compression
+            f'\n    def compress_context(self, context: str, max_len: int = {rng.choice(thresholds):.0f}) -> str:\n        """Compress long context to fit within token budget."""\n        if len(context) <= max_len:\n            return context\n        ratio = max_len / len(context)\n        words = context.split()\n        keep = int(len(words) * ratio)\n        return " ".join(words[:keep]) + "...[compressed]"',
+            # Peer review with extra checks
+            '\n    def peer_review(self, code: str) -> dict:\n        """Review code for common issues before committing."""\n        issues = []\n        if "import os" in code:\n            issues.append("direct os import may be unsafe")\n        if len(code) > 10000:\n            issues.append("code exceeds 10KB safety threshold")\n        if code.count("while True") > 3:\n            issues.append("potential infinite loop detected")\n        if "exec(" in code or "eval(" in code:\n            issues.append("dynamic code execution detected")\n        if code.count("\\n") > 500:\n            issues.append("excessive line count")\n        return {"approved": len(issues) == 0, "issues": issues}',
+            # Anomaly with tighter threshold
+            f'\n    def detect_anomaly(self, metrics: dict) -> bool:\n        """Detect anomalous performance metrics."""\n        if not hasattr(self, "_baseline_metrics"):\n            self._baseline_metrics = metrics\n            return False\n        threshold = {rng.choice([0.2, 0.3, 0.4, 0.5]):.2f}\n        for key in metrics:\n            if key in self._baseline_metrics:\n                baseline = self._baseline_metrics[key]\n                if baseline > 0 and abs(metrics[key] - baseline) / baseline > threshold:\n                    return True\n        self._baseline_metrics = metrics\n        return False',
+            # Cost tracking with budget
+            '\n    def track_cost(self, tokens: int, latency_ms: float) -> dict:\n        """Track inference cost for budget management."""\n        if not hasattr(self, "_cost_log"):\n            self._cost_log = []\n        self._cost_log.append({"tokens": tokens, "latency_ms": latency_ms, "step": len(self._cost_log)})\n        total = sum(c["tokens"] for c in self._cost_log)\n        budget = getattr(self, "_token_budget", 100000)\n        return {"total_tokens": total, "avg_latency": sum(c["latency_ms"] for c in self._cost_log) / max(len(self._cost_log), 1), "budget_remaining": max(0, budget - total)}',
+            # Memory with threshold
+            '\n    def optimize_memory(self) -> dict:\n        """Optimize memory usage by clearing unused state."""\n        cleared = 0\n        for attr in list(vars(self).keys()):\n            if attr.startswith("_cache") or attr.startswith("_temp"):\n                delattr(self, attr)\n                cleared += 1\n            elif attr.startswith("_old_"):\n                delattr(self, attr)\n                cleared += 1\n        return {"cleared": cleared, "remaining_attrs": len(vars(self))}',
+            # Prompt optimization with examples
+            '\n    def optimize_prompt(self, prompt: str) -> str:\n        """Optimize prompt for better task completion."""\n        keywords = ["fix", "implement", "add", "remove", "refactor", "test", "debug", "optimize"]\n        task_type = next((k for k in keywords if k in prompt.lower()), "general")\n        prefix = {"fix": "Debug and fix: ", "implement": "Build: ", "add": "Add feature: ", "remove": "Remove: ", "refactor": "Refactor: ", "test": "Write tests for: ", "debug": "Find and fix bug in: ", "optimize": "Performance optimize: "}.get(task_type, "Task: ")\n        return prefix + prompt.strip()',
+            # Rollback with version history tracking
+            '\n    def rollback(self, version: int) -> bool:\n        """Rollback to a previous version if current is degraded."""\n        if not hasattr(self, "_history"):\n            self._history = {}\n        self._history[getattr(self, "version", 0)] = {k: v for k, v in vars(self).items() if not k.startswith("__")}\n        if version in self._history:\n            state = self._history[version]\n            for k, v in state.items():\n                setattr(self, k, v)\n            return True\n        return False',
+        ]
+
+        # Select mutation pool based on version cycles
+        all_mutations = base_mutations + combo_mutations + param_variants
+        mutation_idx = version % len(all_mutations)
+        new_method = all_mutations[mutation_idx]
+
         # Find insertion point
         if "def self_modify" in old_code:
             idx = old_code.index("def self_modify")
@@ -415,7 +449,7 @@ Return ONLY the modified Python code, wrapped in triple backticks.""",
             new_code = old_code[:idx] + new_method + '\n    def run_task' + old_code[idx + len("def run_task"):]
         else:
             new_code = old_code + new_method
-        
+
         return new_code.strip()
     
     def _try_fix_code(self, code: str) -> Optional[str]:
