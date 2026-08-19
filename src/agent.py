@@ -79,7 +79,18 @@ class SelfReferentialAgent:
     itself, validates changes through benchmark evaluation, and maintains
     a history of all versions.
     """
-    
+
+    TASK_METHOD_MAP = {
+        "cap_cost_tracking": "track_cost",
+        "cap_self_evaluate": "self_evaluate",
+        "cap_compress_context": "compress_context",
+        "cap_peer_review": "peer_review",
+        "cap_optimize_memory": "optimize_memory",
+        "cap_rollback": "rollback",
+        "cap_optimize_prompt": "optimize_prompt",
+        "cap_detect_anomaly": "detect_anomaly",
+    }
+
     def __init__(self, tensor_backend, archive_manager, evaluator, config: Optional[Dict[str, Any]] = None):
         self.tensor_backend = tensor_backend
         self.archive_manager = archive_manager
@@ -192,17 +203,6 @@ class DarwinGödelAgent:
         """
         import random as _rng
 
-        TASK_METHOD_MAP = {
-            "cap_cost_tracking": "track_cost",
-            "cap_self_evaluate": "self_evaluate",
-            "cap_compress_context": "compress_context",
-            "cap_peer_review": "peer_review",
-            "cap_optimize_memory": "optimize_memory",
-            "cap_rollback": "rollback",
-            "cap_optimize_prompt": "optimize_prompt",
-            "cap_detect_anomaly": "detect_anomaly",
-        }
-
         pool = self._get_mutation_pool()
 
         # Track which mutations have been tried and their outcomes
@@ -223,7 +223,7 @@ class DarwinGödelAgent:
         # --- Exploit: fill gaps from failed tasks ---
         needed = set()
         for tid in (failed_tasks or task_ids):
-            method = TASK_METHOD_MAP.get(tid)
+            method = self.TASK_METHOD_MAP.get(tid)
             if method and method + "(" not in old_code:
                 needed.add(method)
 

@@ -113,11 +113,11 @@ class ATPMetabolism:
     When ATP is full, learning rate decreases (exploitation mode).
     """
     
-    MAX_ATP = 1000.0
-    REGEN_RATE = 1.0        # ATP per tick (slow regen)
-    COST_PER_TOKEN = 0.1    # ATP cost per token processed
-    
-    def __init__(self, initial_atp: float = MAX_ATP):
+    def __init__(self, initial_atp: float = 1000.0, max_atp: float = 1000.0,
+                 regen_rate: float = 1.0, cost_per_token: float = 0.1):
+        self.MAX_ATP = max_atp
+        self.REGEN_RATE = regen_rate
+        self.COST_PER_TOKEN = cost_per_token
         self.atp = max(0.0, min(self.MAX_ATP, initial_atp))
         
     def consume(self, tokens: int) -> float:
@@ -206,7 +206,10 @@ class AutonomousBehavioralLoop:
             window_size=self.config.get("serotonin_window", 30)
         )
         self.atp = ATPMetabolism(
-            initial_atp=self.config.get("initial_atp", 1000.0)
+            initial_atp=self.config.get("initial_atp", 1000.0),
+            max_atp=self.config.get("max_atp", 1000.0),
+            regen_rate=self.config.get("regen_rate", 1.0),
+            cost_per_token=self.config.get("cost_per_token", 0.1),
         )
         self.boredom = BoredomModule(
             novelty_window=self.config.get("boredom_window", 15)
@@ -230,7 +233,7 @@ class AutonomousBehavioralLoop:
         serotonin, stab_factor = self.serotonin_mod.update(reward)
         
         # ATP fraction remaining
-        atp_fraction = self.atp.atp / ATPMetabolism.MAX_ATP
+        atp_fraction = self.atp.atp / self.atp.MAX_ATP
         
         # Use the boredom module's update for consistency
         # Feed current reward as a proxy for novelty (low reward = low novelty)
@@ -277,16 +280,16 @@ class AutonomousBehavioralLoop:
         return {
             "boredom": boredom,
             "exploration_multiplier": max(0.1, exp_mult),
-            "atp_fraction": self.atp.atp / ATPMetabolism.MAX_ATP,
+            "atp_fraction": self.atp.atp / self.atp.MAX_ATP,
         }
     
     def on_inference(self, tokens_generated: int) -> Dict[str, float]:
-        """Process an inference step — consume ATP, regenerate."""
+        """Process an inference step -- consume ATP, regenerate."""
         consumed = self.atp.consume(tokens_generated)
         regenerated = self.atp.regenerate()
         
         return {
-            "atp_remaining": self.atp.atp / ATPMetabolism.MAX_ATP,
+            "atp_remaining": self.atp.atp / self.atp.MAX_ATP,
             "tokens_consumed": tokens_generated,
             "cost_fraction": consumed,
             "regenerated": regenerated,

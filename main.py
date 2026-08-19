@@ -475,6 +475,9 @@ def main():
             "baseline_window": 20,
             "serotonin_window": 30,
             "initial_atp": 1000.0,
+            "max_atp": 1000.0,
+            "regen_rate": 1.0,
+            "cost_per_token": 0.1,
             "boredom_window": 15,
         },
     }
