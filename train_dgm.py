@@ -101,6 +101,10 @@ from npt_attention import NeuroplasticTransformerBlock
 from neurotransmitters import (
     AutonomousBehavioralLoop,
 )
+# The Rust training backend lives in src/tensor_backend.py so train_dgm.py and
+# train_code.py share one implementation (Embedding forward, Tensor Engine
+# fused loss, Tensor Engine SafeTensors IO).
+from tensor_backend import RustGenerationModel as RustModelBackend
 
 # ─── Model Backend Selection ───────────────────────────────────────────────
 
@@ -386,216 +390,6 @@ class ByteTokenizer:
 
 
 # ─── Model Backends (real forward / real gradients) ───────────────────────
-
-class RustModelBackend:
-    """Real language model on the Tensor-Engine Rust autograd backend.
-
-    Architecture: byte-embedding -> N TransformerBlocks -> output projection.
-    Loss is real cross-entropy over next-byte prediction, backpropagated with
-    the Rust autograd engine, and Adam really updates the model weights.
-
-    NOTE: the softmax-backward overflow (the engine previously passed the raw
-    causal-mask logits to the backend as if they were softmax probabilities,
-    injecting gradients proportional to mask^2) is fixed in the rebuilt
-    binary.  Multi-layer training on the Rust backend is numerically stable.
-    """
-
-    def __init__(
-        self,
-        vocab_size: int = ByteTokenizer.VOCAB_SIZE,
-        d_model: int = 64,
-        d_ff: int = 256,
-        num_layers: int = 2,
-        num_heads: int = 4,
-        max_seq_len: int = 128,
-        lr: float = 3e-4,
-        input_scale: float = 1.0,
-    ):
-        te = _te
-        if d_model % num_heads != 0:
-            raise ValueError(f"d_model ({d_model}) must be divisible by num_heads ({num_heads})")
-
-        self.vocab_size = vocab_size
-        self.d_model = d_model
-        self.d_ff = d_ff
-        self.num_layers = num_layers
-        self.num_heads = num_heads
-        self.max_seq_len = max_seq_len
-        self.lr = lr
-        self.input_scale = input_scale
-
-        self.embed = te.Linear(vocab_size, d_model, False)
-        self.blocks = [te.TransformerBlock(d_model, d_ff, num_heads) for _ in range(num_layers)]
-        self.proj = te.Linear(d_model, vocab_size, True)
-
-        self._optimizer = te.Adam(lr, 0.9, 0.999, 1e-8)
-        self._optim_step = 0
-
-        # Precompute sinusoidal positional encodings [1, max_seq_len, d_model]
-        self._pe_flat: List[float] = []
-        for pos in range(max_seq_len):
-            for d in range(d_model):
-                freq = pos / (10000.0 ** (2 * (d // 2) / d_model))
-                self._pe_flat.append(math.sin(freq) if d % 2 == 0 else math.cos(freq))
-
-        self._params = list(self.embed.parameters())
-        for blk in self.blocks:
-            self._params.extend(blk.parameters())
-        self._params.extend(self.proj.parameters())
-
-    # ── construction helpers ──────────────────────────────────────────────
-
-    def _onehot(self, indices: List[int], n_classes: int) -> Any:
-        data = [0.0] * (len(indices) * n_classes)
-        for i, ix in enumerate(indices):
-            data[i * n_classes + ix] = 1.0
-        return _te.Tensor(data, [len(indices), n_classes])
-
-    # ── forward ───────────────────────────────────────────────────────────
-
-    def forward(self, token_ids: List[List[int]]) -> Any:
-        """Forward pass -> logits tensor [B, max_seq_len, vocab_size]."""
-        B = len(token_ids)
-        S = self.max_seq_len
-        D = self.d_model
-
-        flat = [t for row in token_ids for t in row]
-        x = self.embed.forward(self._onehot(flat, self.vocab_size)).reshape([B, S, D])
-        pe = _te.Tensor(self._pe_flat * B, [B, S, D])
-        x = x.add(pe)
-        # Optional input scaling (legacy overflow workaround; default 1.0).
-        if self.input_scale != 1.0:
-            x = x.mul(_te.Tensor([self.input_scale], [1]))
-
-        for blk in self.blocks:
-            x = blk.forward(x)
-
-        logits = self.proj.forward(x.reshape([B * S, D])).reshape([B, S, self.vocab_size])
-        return logits
-
-    # ── loss / gradients ──────────────────────────────────────────────────
-
-    def _build_loss(self, token_ids: List[List[int]], targets: List[List[int]],
-                    mask: List[List[float]]) -> Tuple[Any, float]:
-        """Build the cross-entropy loss tensor (real autograd graph)."""
-        B = len(token_ids)
-        S = self.max_seq_len
-        V = self.vocab_size
-
-        logits = self.forward(token_ids)
-        log_probs = logits.log_softmax(2).reshape([B * S, V])
-
-        tgt_flat = [t for row in targets for t in row]
-        onehot_t = self._onehot(tgt_flat, V)
-
-        # Expand the per-token mask to [B*S, V] so masked positions contribute
-        # zero to the loss AND receive zero gradient.
-        mask_flat = [1.0 if m else 0.0 for row in mask for m in row]
-        mask_filled = [v for r in range(B * S) for v in (mask_flat[r] for _ in range(V))]
-
-        n_tokens = sum(mask_flat)
-        denom = max(1.0, float(n_tokens))
-        # Cross-entropy: -sum(log_probs * onehot * mask) / n_tokens.  log_softmax
-        # returns non-positive values, so the accumulated sum must be negated.
-        loss_t = (
-            log_probs.mul(onehot_t)
-            .mul(_te.Tensor(mask_filled, [B * S, V]))
-            .sum()
-            .neg()
-            .div(_te.Tensor([denom], [1]))
-        )
-        loss_value = float(loss_t.get_data()[0])
-        return loss_t, loss_value
-
-    def loss_and_backward(self, token_ids: List[List[int]], targets: List[List[int]],
-                          mask: List[List[float]]) -> Tuple[float, float, int]:
-        """Real loss + backward. Returns (loss, grad_norm, tokens_used)."""
-        loss_t, loss_value = self._build_loss(token_ids, targets, mask)
-        loss_t.backward()
-
-        grad_norm_sq = 0.0
-        for p in self._params:
-            g = p.grad()
-            if g:
-                grad_norm_sq += sum(x * x for x in g)
-        grad_norm = math.sqrt(grad_norm_sq)
-
-        n_tokens = sum(1.0 if m else 0.0 for row in mask for m in row)
-        return loss_value, grad_norm, int(n_tokens)
-
-    def eval_loss(self, token_ids: List[List[int]], targets: List[List[int]],
-                  mask: List[List[float]]) -> Tuple[float, int]:
-        """Forward-only loss (no gradient). Returns (loss, tokens_used)."""
-        _, loss_value = self._build_loss(token_ids, targets, mask)
-        n_tokens = sum(1.0 if m else 0.0 for row in mask for m in row)
-        return loss_value, int(n_tokens)
-
-    def step(self, lr: float) -> None:
-        """Real Adam step over real gradients, then zero the gradients."""
-        self._optimizer.lr = float(lr)
-        self._optimizer.step(self._params)
-        self._optimizer.zero_grad(self._params)
-        self._optim_step += 1
-
-    def predict_next(self, window: List[int], temperature: float = 0.8) -> int:
-        """Sample the next byte id from the real model output."""
-        # Left-pad/truncate the window to exactly max_seq_len for one forward pass.
-        window = list(window[-self.max_seq_len:])
-        if len(window) < self.max_seq_len:
-            window = [ByteTokenizer.PAD] * (self.max_seq_len - len(window)) + window
-
-        logits = self.forward([window])
-        data = logits.get_data()
-        last_logits = data[-self.vocab_size:]
-
-        if temperature <= 0.0:
-            return int(max(range(self.vocab_size), key=lambda v: last_logits[v]))
-        logits_t = [x / temperature for x in last_logits]
-        m = max(logits_t)
-        exps = [math.exp(x - m) for x in logits_t]
-        total = sum(exps)
-        probs = [e / total for e in exps]
-        return self._sample_from(probs)
-
-    @staticmethod
-    def _sample_from(probs: List[float]) -> int:
-        r = random.random()
-        acc = 0.0
-        for i, p in enumerate(probs):
-            acc += p
-            if r <= acc:
-                return i
-        return len(probs) - 1
-
-    # ── introspection / checkpointing ─────────────────────────────────────
-
-    def parameters(self) -> Dict[str, Any]:
-        if not NUMPY_AVAILABLE:
-            return {f"p{i}": list(p.get_data()) for i, p in enumerate(self._params)}
-        return {f"p{i}": np.asarray(p.get_data(), dtype=np.float32) for i, p in enumerate(self._params)}
-
-    def num_parameters(self) -> int:
-        return sum(len(p.get_data()) for p in self._params)
-
-    def load_parameters(self, state: Dict[str, Any]) -> None:
-        """Restore weights from a checkpoint dict (keys ``p0..pN``).
-
-        Must be called on a model built with the same architecture (d_model,
-        d_ff, num_layers, num_heads, max_seq_len, vocab_size) as the checkpoint.
-        """
-        if len(state) != len(self._params):
-            raise ValueError(
-                f"checkpoint has {len(state)} tensors but model has {len(self._params)}"
-            )
-        for i, p in enumerate(self._params):
-            key = f"p{i}"
-            if key not in state:
-                raise KeyError(f"checkpoint is missing tensor '{key}'")
-            p.set_data([float(v) for v in state[key]])
-
-    @property
-    def optimizer_step(self) -> int:
-        return self._optim_step
 
 
 class NumpyModelBackend:
@@ -909,6 +703,10 @@ class NumpyModelBackend:
 
     def parameters(self) -> Dict[str, Any]:
         return {k: v.copy() for k, v in self.params.items()}
+
+    def state_dict(self) -> Dict[str, Any]:
+        """Checkpoint payload (same names/shapes as ``parameters``)."""
+        return self.parameters()
 
     def num_parameters(self) -> int:
         return int(sum(v.size for v in self.params.values()))
@@ -1365,15 +1163,30 @@ class DGMTrainer:
         weights_path = checkpoint_dir / f"checkpoint_step_{step}.safetensors"
         meta_path = checkpoint_dir / f"checkpoint_step_{step}.json"
 
-        weights = self.backend.parameters()
-        if SAFETENSORS_AVAILABLE:
-            st = {k: np.asarray(v, dtype=np.float32) for k, v in weights.items()}
+        # Rust backend writes through Tensor Engine's SafeTensors helper; the
+        # numpy backend keeps the independent safetensors/npz path.
+        if isinstance(self.backend, RustModelBackend):
+            weights_path = Path(self.backend.save_state_dict(str(weights_path)))
+        elif SAFETENSORS_AVAILABLE:
+            st = {
+                k: np.asarray(v, dtype=np.float32)
+                for k, v in self.backend.state_dict().items()
+            }
             _st_save_file(st, str(weights_path))
         elif NUMPY_AVAILABLE:  # pragma: no cover
-            np.savez(weights_path.with_suffix(".npz"), **{k: np.asarray(v, dtype=np.float32) for k, v in weights.items()})
+            np.savez(
+                weights_path.with_suffix(".npz"),
+                **{
+                    k: np.asarray(v, dtype=np.float32)
+                    for k, v in self.backend.state_dict().items()
+                },
+            )
             weights_path = weights_path.with_suffix(".npz")
         else:  # pragma: no cover
-            json.dump({k: list(v) for k, v in weights.items()}, open(weights_path.with_suffix(".json"), "w"))
+            json.dump(
+                {k: list(v) for k, v in self.backend.state_dict().items()},
+                open(weights_path.with_suffix(".json"), "w"),
+            )
             weights_path = weights_path.with_suffix(".json")
 
         metadata = {

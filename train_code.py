@@ -38,6 +38,14 @@ sys.path.insert(0, str(Path(__file__).parent / "src"))
 
 from tensor_backend import TensorBackend, RustGenerationModel, TrainingResult
 
+try:  # Prefer the DGM bindings; fall back to a plain tensor_engine install.
+    import dgm_engine as te
+except ImportError:  # pragma: no cover - depends on the build
+    try:
+        import tensor_engine as te
+    except ImportError:
+        te = None
+
 
 # ── Data Loading ──────────────────────────────────────────────────────────
 
@@ -224,15 +232,13 @@ def train_step_batch(
             flat.extend(row)
         one_hot.append(flat)
 
-    # Convert to PyTensor for rust backend
-    import tensor_engine as te
+    # Convert to a PyTensor for the fused Tensor Engine cross-entropy.
     flat_data = [x for row in one_hot for x in row]
     target_tensor = te.Tensor(flat_data, [n, seq_len, vocab])
 
     result = backend.train_step(logits, target_tensor, loss_fn="ce")
-    # Normalize by number of positions to get per-token loss
-    total_tokens = sum(len(t) for t in targets)
-    return result.loss / max(total_tokens, 1)
+    # Tensor Engine's fused loss already returns the mean per position.
+    return result.loss
 
 
 def validate(
@@ -242,37 +248,29 @@ def validate(
     max_seq: int = 128,
     batch_size: int = 8,
 ) -> float:
-    """Compute average validation loss."""
+    """Compute average validation loss with Tensor Engine's fused loss."""
     if not val_chunks:
         return float("inf")
 
+    pad = RustGenerationModel.PAD
     total_loss = 0.0
-    count = 0
+    total_tokens = 0
     for i in range(0, len(val_chunks), batch_size):
         batch = val_chunks[i:i + batch_size]
         inputs, targets = encode_batch(model, batch, max_seq)
         if not inputs:
             continue
-        # Forward only (no backward)
-        logits = model.forward(inputs)
-        data = logits.get_data()
-        vocab = model.vocab_size
-        batch_loss = 0.0
-        for j, tgt_seq in enumerate(targets):
-            offset = j * max_seq * vocab
-            for pos in range(min(len(tgt_seq) - 1, max_seq - 1)):
-                pos_offset = offset + pos * vocab
-                row = data[pos_offset:pos_offset + vocab]
-                target = tgt_seq[pos]
-                if target < 0 or target >= vocab:
-                    continue
-                m = max(row)
-                log_sum = math.log(sum(math.exp(x - m) for x in row)) + m
-                batch_loss += row[target] - log_sum
-                count += 1
-        total_loss += -batch_loss
+        # Supervise positions where both the input byte and the next byte are
+        # real (not padding); eval_loss drops the rest before the loss.
+        masks = [
+            [1.0 if row_in[j] != pad and row_tgt[j] != pad else 0.0 for j in range(max_seq)]
+            for row_in, row_tgt in zip(inputs, targets)
+        ]
+        loss, n_tokens = model.eval_loss(inputs, targets, masks)
+        total_loss += loss * n_tokens
+        total_tokens += n_tokens
 
-    return total_loss / max(count, 1)
+    return total_loss / max(total_tokens, 1)
 
 
 def train_model(
