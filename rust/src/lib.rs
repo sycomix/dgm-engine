@@ -1,12 +1,27 @@
-//! Darwin Gödel Machine - Rust Core Library
+//! Darwin Gödel Machine — PyO3 surface over Tensor Engine 1.0.0-beta.9.
 //!
-//! Re-exports Tensor-Engine PyO3 bindings (Tensor, TransformerBlock, Adam, etc.)
-//! and adds DGM-specific classes: EvolutionStep, CrossEntropyLoss, MSELoss.
+//! This module re-exports the Tensor Engine classes DGM uses and adds:
+//! - `EvolutionStep`, a small DGM-specific evolution record.
+//! - `load_safetensors` / `save_safetensors`, which exchange
+//!   `{name: Tensor}` dictionaries with Python without a Python-side parser.
+//!
+//! Everything numeric (layers, losses, optimizers, numpy interop) comes from
+//! Tensor Engine; DGM intentionally keeps no duplicate implementations.
+
+use std::collections::HashMap;
 
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
+use safetensors::tensor::{Dtype, TensorView};
 
-// Import specific types from tensor_engine's python_bindings to avoid name conflict
-use tensor_engine::python_bindings::{PyTensor, PyLinear, PySGD, PyAdam, PyTransformerBlock, PyTokenizer};
+// Re-export the Tensor Engine Python classes. `PyLabels` backs the
+// `forward_from_labels` loss paths; `PyEmbedding` replaces the one-hot
+// `Linear` input in the DGM byte model.
+use tensor_engine::python_bindings::{
+    PyAdam, PyCrossEntropyLogitsLoss, PyCrossEntropyLoss, PyEmbedding, PyLabels, PyLinear,
+    PyMSELoss, PyNLLLoss, PySGD, PySoftmaxCrossEntropyLoss, PyTensor, PyTokenizer,
+    PyTransformerBlock,
+};
 
 /// One evolution step recorded by DGM.
 #[pyclass]
@@ -50,61 +65,74 @@ impl EvolutionStep {
     }
 }
 
-/// CrossEntropyLoss – computes softmax + NLL loss.
-#[pyclass]
-struct CrossEntropyLoss {}
-
-#[pymethods]
-impl CrossEntropyLoss {
-    #[new]
-    fn new() -> Self {
-        CrossEntropyLoss {}
+/// Load a SafeTensors byte buffer into a `{name: Tensor}` dictionary.
+///
+/// `transpose` follows Tensor Engine's loader semantics: two-dimensional
+/// weights are transposed to the engine's `[in, out]` layout.
+#[pyfunction]
+#[pyo3(signature = (data, transpose=false))]
+fn load_safetensors(py: Python<'_>, data: &[u8], transpose: bool) -> PyResult<Py<PyDict>> {
+    let tensors =
+        tensor_engine::io::safetensors_loader::load_safetensors_from_bytes(data, transpose)
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    let dict = PyDict::new(py);
+    for (name, tensor) in tensors {
+        // Internal layout marker, not a model tensor.
+        if name == tensor_engine::io::WEIGHT_LAYOUT_KEY {
+            continue;
+        }
+        dict.set_item(name, Py::new(py, PyTensor { inner: tensor })?)?;
     }
-
-    /// Forward pass: logits (Tensor) and targets (Tensor) → f32 loss.
-    fn forward(&self, logits: &PyTensor, targets: &PyTensor) -> PyResult<f64> {
-        // inner is already Arc<Mutex<TensorData>> — Tensor struct itself
-        let log_tensor = &logits.inner;
-        let target_tensor = &targets.inner;
-
-        // softmax over axis 0
-        let softmax_out = log_tensor.softmax(0);
-        let log_prob = softmax_out.log_softmax(0);
-
-        // loss = - mean(target * log_prob) — scalar via sum
-        let loss_val = target_tensor.mul(&log_prob).sum();
-        Ok(-(loss_val.to_vec()[0] as f64))
-    }
+    Ok(dict.unbind())
 }
 
-/// MSELoss – computes mean-squared error.
-#[pyclass]
-struct MSELoss {}
-
-#[pymethods]
-impl MSELoss {
-    #[new]
-    fn new() -> Self {
-        MSELoss {}
+/// Serialize a `{name: Tensor}` dictionary into SafeTensors bytes.
+///
+/// DGM tensors are float32. Values are written little-endian, which is the
+/// SafeTensors representation on all supported platforms.
+#[pyfunction]
+#[pyo3(signature = (tensors, metadata=None))]
+fn save_safetensors(
+    tensors: &Bound<'_, PyDict>,
+    metadata: Option<HashMap<String, String>>,
+) -> PyResult<Vec<u8>> {
+    // Own every payload first: TensorView borrows the bytes, so the buffers
+    // must outlive the views built in the second pass.
+    let mut owned: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::with_capacity(tensors.len());
+    for (key, value) in tensors.iter() {
+        let name: String = key.extract()?;
+        let tensor: PyRef<'_, PyTensor> = value.extract().map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err(format!(
+                "save_safetensors values must be Tensor objects (key '{name}')"
+            ))
+        })?;
+        let shape = tensor.inner.shape();
+        let flat = tensor.inner.to_vec();
+        let mut bytes = Vec::with_capacity(flat.len() * 4);
+        for value in flat {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        owned.push((name, shape, bytes));
     }
 
-    /// Forward pass: predictions (Tensor) and targets (Tensor) → f32 loss.
-    fn forward(&self, predictions: &PyTensor, targets: &PyTensor) -> PyResult<f64> {
-        // inner is already Arc<Mutex<TensorData>> — Tensor struct itself
-        let pred = &predictions.inner;
-        let tgt = &targets.inner;
+    let views: Vec<(String, TensorView<'_>)> = owned
+        .iter()
+        .map(|(name, shape, data)| {
+            TensorView::new(Dtype::F32, shape.clone(), data)
+                .map(|view| (name.clone(), view))
+                .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
+        })
+        .collect::<PyResult<_>>()?;
 
-        let diff = pred.sub(tgt);
-        let mse_tensor = diff.pow(2.0);
-        let sum_val: f32 = mse_tensor.sum().to_vec()[0];
-        Ok(sum_val as f64)
-    }
+    safetensors::serialize(views, metadata)
+        .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
 }
 
-/// Initialize the PyO3 module — re-exports + DGM-specific classes.
+/// Initialize the DGM Engine PyO3 module — Tensor Engine re-exports plus the
+/// DGM-specific record and SafeTensors helpers.
 #[pymodule]
 fn dgm_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    // Re-export all tensor-engine Python-bindings into this namespace
+    // Core Tensor Engine surface (unchanged).
     m.add_class::<PyTensor>()?;
     m.add_class::<PyLinear>()?;
     m.add_class::<PySGD>()?;
@@ -112,10 +140,21 @@ fn dgm_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTransformerBlock>()?;
     m.add_class::<PyTokenizer>()?;
 
-    // DGM-specific classes
+    // Widened surface: embedding + real loss classes.
+    m.add_class::<PyEmbedding>()?;
+    m.add_class::<PyLabels>()?;
+    m.add_class::<PyMSELoss>()?;
+    m.add_class::<PyCrossEntropyLoss>()?;
+    m.add_class::<PySoftmaxCrossEntropyLoss>()?;
+    m.add_class::<PyCrossEntropyLogitsLoss>()?;
+    m.add_class::<PyNLLLoss>()?;
+
+    // SafeTensors IO.
+    m.add_function(wrap_pyfunction!(load_safetensors, m)?)?;
+    m.add_function(wrap_pyfunction!(save_safetensors, m)?)?;
+
+    // DGM-specific records.
     m.add_class::<EvolutionStep>()?;
-    m.add_class::<CrossEntropyLoss>()?;
-    m.add_class::<MSELoss>()?;
 
     Ok(())
 }
