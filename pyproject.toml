@@ -6,7 +6,7 @@ build-backend = "maturin"
 name = "dgm-engine"
 version = "0.1.0"
 description = "Darwin Gödel Machine - Self-Referential AI Agent with Tensor-Engine Runtime"
-requires-python = ">=3.9"
+requires-python = ">=3.11,<3.14"
 dependencies = [
     "numpy>=1.21",
     "safetensors>=0.4",

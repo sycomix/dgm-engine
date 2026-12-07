@@ -14,7 +14,25 @@ path = "src/bin/engine.rs"
 
 [dependencies]
 pyo3 = { version = "0.28", features = ["extension-module", "auto-initialize"] }
-tensor_engine = { path = "../tensor-engine", features = ["python_bindings", "openblas", "server", "safe_tensors", "with_tokenizers", "async_ops", "metrics", "distributed"] }
+# The tensor-engine submodule is pinned in .gitmodules (see the "Tensor Engine
+# dependency" section of README.md). Every feature below has a call site:
+#   python_bindings — rust/src/lib.rs re-exports PyTensor/PyLinear/PyAdam/...
+#   server          — rust/src/bin/engine.rs calls tensor_engine::server::serve
+#                     and server/engine_server.py drives the resulting binary
+#   safe_tensors    — checkpoint load/save through Tensor Engine's io helpers
+#   vision          — REQUIRED AT beta.9: tensor_engine::python_bindings::models
+#                     references io::image_text_dataloader unconditionally, and
+#                     that module only exists with `vision` (io/mod.rs gates it).
+#                     Dropping `vision` is an upstream compile error, not a DGM
+#                     call site. The `image` crate is already pulled in by
+#                     `server`, so this adds no crate.
+# `openblas` is NOT here: Tensor Engine's `blas-src` emits a `blas.lib` link
+# directive on every platform while its cblas call sites are `not(windows)`,
+# so enabling it on Windows fails at link time. It is an opt-in feature below,
+# enabled for the Linux/Docker build. On Windows Tensor Engine uses ndarray.
+# `server` already turns on `with_tokenizers` and `safe_tensors` transitively.
+# audio/WGPU/CUDA/metrics/distributed/async_ops stay off: no call site.
+tensor_engine = { path = "../tensor-engine", default-features = false, features = ["python_bindings", "server", "safe_tensors", "vision"] }
 ndarray = "=0.16.1"
 safetensors = "0.7"
 serde = { version = "1.0", features = ["derive"] }
@@ -26,12 +44,14 @@ uuid = { version = "1.7", features = ["v4"] }
 chrono = "0.4"
 
 [features]
-default = ["openblas"]
+default = []
+# BLAS-backed matmul. Linux/macOS only: see the dependency comment above.
 openblas = ["tensor_engine/openblas"]
-server = ["tensor_engine/server"]
+# Opt-in CUDA backend. Not built by default: Tensor Engine loads the NVIDIA
+# driver at runtime and would panic on CPU-only machines.
 cuda = ["tensor_engine/backend_cuda"]
 
 [profile.release]
 opt-level = 3
-lto = true
+lto = "fat"
 codegen-units = 1

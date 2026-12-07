@@ -1,0 +1,3 @@
+[submodule "tensor-engine"]
+	path = tensor-engine
+	url = https://github.com/sycomix/Tensor-Engine.git

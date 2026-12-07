@@ -1,43 +1,45 @@
 # DGM Engine - Multi-stage Dockerfile
 # ============================
 # Build: docker build -t darwin-godel-machine:latest .
-# Run:   docker run --gpus all -p 8080:8080 darwin-godel-machine:latest
+# Run:   docker run --rm -p 8080:8080 darwin-godel-machine:latest
+#
+# The Tensor Engine dependency is a git submodule. Check it out before building:
+#   git clone <repo>
+#   cd dgm-engine && git submodule update --init
+# (Not --recursive: Tensor Engine has model submodules DGM does not need.)
 # ============================
 
 # ------------------------------------------------------------------
-# Stage 1: Build Rust Tensor-Engine + DGM Engine PyO3 bindings
+# Stage 1: Build the DGM Engine PyO3 extension (and Tensor Engine with it)
+# ------------------------------------------------------------------
 FROM python:3.11 AS rust-builder
 
-# Install Rust toolchain and build dependencies
-# Note: Using python:3.11 (not slim) to ensure full C standard library is available
-# patchelf is required by maturin to fix RPATHs in the built .so (OpenBLAS/gfortran)
+# Install Rust toolchain and build dependencies.
+# patchelf is required by maturin to fix RPATHs in the built .so.
+# libopenblas-dev is needed because the openblas feature links the system BLAS.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl gcc g++ pkg-config patchelf libopenblas-dev libopenblas0-pthread libgfortran5 libssl-dev libc6-dev \
     && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
     && . $HOME/.cargo/env \
     && rustup install stable \
-    && pip install --no-cache-dir maturin
+    && pip install --no-cache-dir "maturin>=1.11,<2.0"
 
 WORKDIR /build/dgm_engine
 
-# Copy Rust workspace first (leverages Docker cache better)
+# Copy the Rust workspace and the pinned Tensor Engine submodule.
 COPY rust/ ./rust/
 COPY tensor-engine/ ./tensor-engine/
 
-# Build the Rust libraries in release mode
-RUN . $HOME/.cargo/env && \
-    cd tensor-engine && cargo build --all-features --release && \
-    cd ../rust && cargo build --release --all-features
-
-# Copy Python project files and build maturin wheel
+# Copy Python project files.
 COPY pyproject.toml ./pyproject.toml
 COPY main.py ./main.py
 COPY src/ ./src/
-COPY models/ ./models/
 
-# Build the wheel (maturin develop requires a virtualenv, so we use build + pip install)
+# Build the wheel in release mode. maturin compiles the tensor_engine
+# dependency with exactly the features selected in rust/Cargo.toml, so no
+# separate `--all-features` build is needed (or wanted).
 RUN . $HOME/.cargo/env && \
-    maturin build --release -i python3.11
+    maturin build --release -i python3.11 --features openblas
 
 # ------------------------------------------------------------------
 # Stage 2: Runtime image (minimal)
@@ -63,7 +65,6 @@ WORKDIR /app
 # maturin places the wheel in <manifest-dir>/target/wheels/ (manifest is rust/Cargo.toml)
 COPY --from=rust-builder /build/dgm_engine/rust/target/wheels/ /tmp/wheels/
 COPY --from=rust-builder /build/dgm_engine/src/ ./src/
-COPY --from=rust-builder /build/dgm_engine/models/ ./models/
 COPY --from=rust-builder /build/dgm_engine/main.py ./main.py
 
 # Install the wheel
@@ -72,8 +73,6 @@ RUN pip install --no-cache-dir /tmp/wheels/*.whl && \
 
 ENV PYTHONUNBUFFERED=1 \
     RUST_LOG=info \
-    DGM_MODEL_PATH=/app/models/default.safetensors \
-    DGM_SERVER_PORT=8080 \
     OMP_NUM_THREADS=4
 
 # Create non-root user for security

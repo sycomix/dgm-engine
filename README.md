@@ -61,14 +61,21 @@ The Autonomous Behavioral Loop modulates agent behavior:
 
 ### Prerequisites
 
-- Python 3.9+
-- Rust toolchain + Cargo
-- maturin (`pip install maturin`)
+- Python 3.11–3.13 (Tensor Engine supports 3.11, 3.12 and 3.13)
+- Rust toolchain 1.88+ (`cargo`)
+- maturin (`pip install "maturin>=1.11,<2.0"`)
+- A checked-out `tensor-engine/` submodule (pinned to Tensor Engine `a5d1ba11`, 1.0.0-beta.9)
 
 ### Installation
 
 ```bash
+# Tensor Engine is a git submodule pinned by commit; fetch it first.
+git clone https://github.com/sycomix/dgm-engine
 cd dgm-engine
+# Not --recursive: Tensor Engine carries model submodules (Qwen3.5-*) that
+# DGM does not need, and the repo still has a legacy SWE-bench gitlink.
+git submodule update --init
+
 pip install -e .
 cd rust && maturin develop --release && cd ..
 ```
