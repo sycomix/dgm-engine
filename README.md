@@ -127,7 +127,9 @@ python -m pytest tests/test_agent.py -v
 | `test_archive.py` | 13 | Selection, novelty, pruning, sliding window, persistence |
 | `test_evaluator.py` | 8 | SWE-bench/Polyglot datasets, result/summary types |
 | `test_agent.py` | 13 | Mutation pool, guided selection, safety, code insertion |
-| `test_tensor.py` | 4 | Perplexity scoring, encode/decode roundtrip |
+| `test_tensor.py` | 5 | Perplexity scoring, encode/decode roundtrip, real checkpoint load |
+| `test_train_backends.py` | 8 | Rust/NumPy backend equivalence, fused losses, checkpoint IO |
+| `test_engine_server.py` | 5 | Loopback default, public bind opt-in, model discovery, error bodies |
 
 ## Configuration
 
@@ -167,6 +169,47 @@ config = {
     "max_seq_len": 128,
     "vocab_size": 257,
 }
+```
+
+### Tensor-Engine HTTP Server
+
+The `engine` binary exposes an OpenAI-compatible `/v1/chat/completions` endpoint. The Python wrapper (`server/engine_server.py`) manages the subprocess lifecycle.
+
+**Default behavior (loopback):**
+```python
+from server.engine_server import EngineServer
+
+server = EngineServer()
+server.start(port=8000, model_registry_path="models/")  # binds to 127.0.0.1:8000
+server.wait_ready(timeout=60)
+result = server.infer("hello", model="my-model")
+server.stop()
+```
+
+**Public bind (explicit opt-in required):**
+```python
+# Binding to 0.0.0.0 requires --allow-public-bind because the server has no auth
+server.start(host="0.0.0.0", port=8000, model_registry_path="models/", allow_public_bind=True)
+```
+
+**Model discovery:**
+The server scans `--model-registry <dir>` for HuggingFace-style model directories (each must have `config.json`, `tokenizer.json`, and weights). DGM's own `p0..pN` SafeTensors checkpoints are **not** registry-loadable; they must be loaded through the Python backend (`TensorBackend` with `model_path`).
+
+```python
+models = server.list_models()  # GET /v1/models
+# Returns: [{"id": "model-name", "status": "available|loaded", ...}]
+```
+
+**Error handling:**
+Server errors are surfaced as `EngineServerError` with `status` and `body` (parsed JSON or raw text):
+```python
+from server.engine_server import EngineServerError
+
+try:
+    server.infer("hello", model="missing-model")
+except EngineServerError as e:
+    print(e.status)  # HTTP status code
+    print(e.body)    # Server's error response
 ```
 
 ## Project Structure

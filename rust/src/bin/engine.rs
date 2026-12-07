@@ -29,7 +29,7 @@ async fn main() {
     // (features = ["server"] in Cargo.toml).  Parse CLI flags and start.
     let args: Vec<String> = std::env::args().collect();
 
-    let host = parse_arg(&args, "--host", "0.0.0.0");
+    let host = parse_arg(&args, "--host", "127.0.0.1");
     let port = parse_u16(&args, "--port", 8000);
     let max_concurrent = parse_usize(&args, "--max-concurrent", 10);
     let timeout_secs = parse_usize(&args, "--timeout", 30);
@@ -37,6 +37,20 @@ async fn main() {
         let v = parse_arg(&args, "--model-registry", "");
         if v.is_empty() { None } else { Some(v) }
     };
+
+    // Binding to a non-loopback address exposes the server on the network with
+    // no authentication. Require an explicit opt-in so the default stays local.
+    if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+        let allow_public = args.iter().any(|arg| arg == "--allow-public-bind");
+        if !allow_public {
+            eprintln!(
+                "Refusing to bind to {host}: the server has no authentication.\n\
+                 Use --host 127.0.0.1 (default) for local use, or pass\n\
+                 --allow-public-bind to acknowledge the network exposure."
+            );
+            std::process::exit(2);
+        }
+    }
 
     let config = tensor_engine::server::ServerConfig {
         host,

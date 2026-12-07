@@ -42,13 +42,22 @@
 ### 5. Training Pipeline with Dataset Integration ✅ COMPLETE
 - **File**: `dgm_engine/train_dgm.py`
 - **Classes**: `ReasoningDataset`, `DGMTrainer`, `AdamOptimizer`, `ReasoningLoss`
-- **Features**:
+- **Features**: 
   - HuggingFace streaming loader for reasoning-corpus-4K-5M-v1 (68GB, ~3.6M samples)
   - Synthetic fallback when HF datasets unavailable
   - Assistant-only loss mode recommended per dataset documentation
   - Three formatting modes: reasoning, answer_only, chatml
   - Validation split via BLAKE2b hashing
   - Checkpoint saving every N batches
+
+### 6. Tensor-Engine HTTP Server Hardening ✅ COMPLETE
+- **Files**: `rust/src/bin/engine.rs`, `server/engine_server.py`
+- **Classes/Components**: `EngineServer`, `EngineServerError`, engine binary CLI
+- **Features**:
+  - Loopback default (`127.0.0.1`) with explicit `--allow-public-bind` opt-in for `0.0.0.0`
+  - `/v1/models` endpoint returns model registry discovery results
+  - Server error bodies surfaced via `EngineServerError.body` (status + parsed JSON or raw text)
+  - Real integration tests: loopback start, public bind with opt-in, model discovery, error handling
 
 ## Training Pipeline Integration
 

@@ -25,7 +25,21 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.request import Request, urlopen
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
+
+
+class EngineServerError(RuntimeError):
+    """The engine server returned an error response.
+
+    ``status`` is the HTTP status code and ``body`` is the parsed JSON body
+    (or the raw text when the body was not JSON), so callers can show the
+    server's own error message instead of a bare "request failed".
+    """
+
+    def __init__(self, message: str, status: Optional[int] = None, body: Any = None):
+        super().__init__(message)
+        self.status = status
+        self.body = body
 
 
 class EngineServer:
@@ -46,17 +60,24 @@ class EngineServer:
         max_concurrent: int = 4,
         timeout_seconds: int = 60,
         log_file: Optional[str] = None,
+        allow_public_bind: bool = False,
     ) -> None:
         """Launch the ``engine`` binary as a background subprocess.
 
         Args:
-            host: Listening address.
+            host: Listening address. Defaults to loopback; the engine binary
+                refuses any other address unless ``allow_public_bind`` is set,
+                because the server has no authentication.
             port: Listening port.
             model_registry_path: Directory containing HuggingFace-style
                 model directories (config.json + tokenizer.json + weights).
+                DGM's own ``p0..pN`` checkpoints are NOT registry-loadable;
+                see README.md ("Tensor-Engine HTTP server").
             max_concurrent: Max concurrent inference requests.
             timeout_seconds: Request timeout.
             log_file: Optional file for engine stdout/stderr (default: discard).
+            allow_public_bind: Acknowledge network exposure for a non-loopback
+                ``host`` (passed through to the engine as --allow-public-bind).
         """
         if self._proc and self._proc.poll() is None:
             raise RuntimeError(f"Server already running (pid={self._proc.pid})")
@@ -71,6 +92,8 @@ class EngineServer:
             cmd.extend(["--model-registry", str(model_registry_path)])
         cmd.extend(["--max-concurrent", str(max_concurrent)])
         cmd.extend(["--timeout", str(timeout_seconds)])
+        if allow_public_bind:
+            cmd.append("--allow-public-bind")
 
         self._host = host
         self._port = port
@@ -143,28 +166,16 @@ class EngineServer:
     ) -> str:
         """Send a ``/v1/chat/completions`` request and return the generated text.
 
-        Raises ``ConnectionError`` if the server is unreachable.
+        Raises ``EngineServerError`` (with ``status``/``body``) on an HTTP
+        error response, or ``ConnectionError`` if the server is unreachable.
         """
-        url = f"{self.base_url}/v1/chat/completions"
-        payload = {
-            "model": model,
-            "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            "top_p": top_p,
-        }
-        data = json.dumps(payload).encode("utf-8")
-        req = Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
-        try:
-            with urlopen(req, timeout=120) as resp:
-                body = json.loads(resp.read().decode("utf-8"))
-                choices = body.get("choices", [])
-                if choices:
-                    msg = choices[0].get("message", {})
-                    return msg.get("content", "") if isinstance(msg, dict) else str(msg)
-                return ""
-        except (URLError, OSError) as e:
-            raise ConnectionError(f"engine server request failed: {e}") from e
+        return self.chat(
+            [{"role": "user", "content": prompt}],
+            model=model,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+        )
 
     def chat(
         self,
@@ -172,15 +183,38 @@ class EngineServer:
         model: str = "default",
         max_tokens: int = 512,
         temperature: float = 0.7,
+        top_p: Optional[float] = None,
     ) -> str:
         """Send a multi-message chat completion request."""
         url = f"{self.base_url}/v1/chat/completions"
-        payload = {
+        payload: Dict[str, Any] = {
             "model": model,
             "messages": messages,
             "max_tokens": max_tokens,
             "temperature": temperature,
         }
+        if top_p is not None:
+            payload["top_p"] = top_p
+        return self._post_chat(url, payload)
+
+    def list_models(self) -> List[Dict[str, Any]]:
+        """Return the OpenAI-style model list from ``GET /v1/models``.
+
+        Raises ``EngineServerError`` on an HTTP error response.
+        """
+        url = f"{self.base_url}/v1/models"
+        try:
+            with urlopen(Request(url, method="GET"), timeout=30) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        except HTTPError as e:
+            raise self._http_error(e) from e
+        except (URLError, OSError) as e:
+            raise ConnectionError(f"engine server request failed: {e}") from e
+        return body.get("data", [])
+
+    # ── internals ──────────────────────────────────────────────────────────
+
+    def _post_chat(self, url: str, payload: Dict[str, Any]) -> str:
         data = json.dumps(payload).encode("utf-8")
         req = Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
         try:
@@ -191,10 +225,32 @@ class EngineServer:
                     msg = choices[0].get("message", {})
                     return msg.get("content", "") if isinstance(msg, dict) else str(msg)
                 return ""
+        except HTTPError as e:
+            raise self._http_error(e) from e
         except (URLError, OSError) as e:
             raise ConnectionError(f"engine server request failed: {e}") from e
 
-    # ── internals ──────────────────────────────────────────────────────────
+    @staticmethod
+    def _http_error(error: HTTPError) -> EngineServerError:
+        """Turn an HTTPError into an EngineServerError carrying the body."""
+        try:
+            raw = error.read().decode("utf-8", errors="replace")
+        except OSError:
+            raw = ""
+        try:
+            body: Any = json.loads(raw) if raw else None
+        except json.JSONDecodeError:
+            body = raw or None
+        message = f"engine server returned HTTP {error.code}"
+        if isinstance(body, dict):
+            err = body.get("error")
+            if isinstance(err, dict) and err.get("message"):
+                message = f"{message}: {err['message']}"
+            elif isinstance(err, str):
+                message = f"{message}: {err}"
+        elif isinstance(body, str) and body:
+            message = f"{message}: {body}"
+        return EngineServerError(message, status=error.code, body=body)
 
     @staticmethod
     def _find_engine_binary() -> Path:
